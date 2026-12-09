@@ -24,7 +24,7 @@
         <small class="form-hint">
           决定标签的读法与写法：旋转框与分割四边形在标签文件里同形（9 列），必须靠这里声明区分。
           包内 data.yaml 带 task 时会自动识别，但仍以这里的选择为准；纯图片无标注的包也按此类型进入标注流程。
-          分类数据集按「类别文件夹」上传，文件夹名即类别名（如 猫/001.jpg、狗/002.jpg），不含标注文件；分类暂不支持标注。
+          分类数据集按「类别文件夹」上传，文件夹名即类别名（如 猫/001.jpg、狗/002.jpg），不含标注文件；标注方式是「看图改类别」，准备好后在列表点「去标注」逐张调整。
         </small>
       </div>
       <div class="form-group">
@@ -203,9 +203,8 @@
                 v-if="dataset.status === 'prepared'"
                 @click="goAnnotate(dataset)"
                 class="secondary"
-                :disabled="dataset.task === 'classify'"
-                :title="dataset.task === 'classify' ? '分类数据集暂不支持标注，下一步开放' : '打开该数据集的标注任务（无任务自动创建，直达标注页）'"
-              >{{ dataset.task === 'classify' ? '去标注（暂不支持）' : '去标注' }}</button>
+                :title="dataset.task === 'classify' ? '进入分类标注：查看图片并修改类别（封板后为只读）' : '打开该数据集的标注任务（无任务自动创建，直达标注页）'"
+              >去标注</button>
               <button
                 v-if="validationBadge(dataset).text"
                 @click="revalidateItem(dataset)"
@@ -2187,7 +2186,7 @@ onActivated(() => {
   color: #1e7e4a;
   border: 1px solid #9ed4b4;
 }
-/* 分类数据集标识（第一步：仅建库+类别识别，标注未开放） */
+/* 分类数据集标识（类别来自文件夹名；标注方式=看图改类别，走 AnnotateClassify 页） */
 .badge-classify {
   background: #e3edfb;
   color: #1f4e8c;

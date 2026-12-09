@@ -194,6 +194,20 @@ def dataset_task(dataset_dir) -> str:
     return "detect"
 
 
+def guard_not_classify(dataset_dir, action: str, meta: dict | None = None) -> None:
+    """分类（classify）数据集闸门：命中时抛 HTTPException(400, 中文原因)，否则什么都不做。
+
+    为什么不在本模块直接 `from ... import`：dataset_service 在**顶层**就从本模块导入
+    dataset_task 等函数，本模块顶层反向导入会形成循环依赖。这里延迟到调用时导入
+    （两个模块此时必然都已加载，只是一次 sys.modules 查表），判据与文案仍只有
+    dataset_service._CLASSIFY_BLOCK_REASONS 一份，annotation / sam 侧不各写一遍 if。
+
+    调用点必须在**任何写盘动作之前**（读 meta 除外），保证 classify 时一个字节都不动。
+    """
+    from src.services.dataset_service import require_not_classify
+    require_not_classify(dataset_dir, action, meta)
+
+
 def ensure_box_bbox(box: dict) -> dict:
     """读取兜底：分割框没存矩形时，用轮廓外接框现算补回。
 
@@ -1420,6 +1434,10 @@ class AnnotationService:
                 ds_meta = load_json(self.datasets_dir / dataset_id / "meta.json")
             except Exception:
                 ds_meta = {}
+            # 分类数据集闸门：分类没有"标注"这个概念（类别=文件夹名，没有 boxes 也没有
+            # annotations/）。放行会在 train/<类别>/ 旁边凭空造出 annotations/ 与本模块
+            # 才会读的标注 JSON —— 结构一半分类一半检测。必须在任何写盘动作之前拦。
+            guard_not_classify(self.datasets_dir / dataset_id, "annotate", ds_meta)
             align = ds_meta.get("class_alignment") or {}
             if align.get("status") == "needs_confirm":
                 return {"ok": False,
@@ -1878,6 +1896,18 @@ class AnnotationService:
     async def export_to_yolo(self, task_id: str):
         """导出标注为YOLO格式；无框/未标注图片写 0 字节空标签文件（negative sample 约定）"""
         def _export_to_yolo_sync():
+            # 分类数据集闸门：必须在下面 try 之前 —— 那个 `except Exception` 会把
+            # HTTPException(400) 吞成 {"ok": False, "error": ...}，路由再转 500，
+            # 用户只能看到"导出失败"而看不到真正原因。导出对分类毫无意义：
+            # 分类没有标签行，唯一效果是在 train/<类别>/ 旁边凭空新建 labels/。
+            _task_file = self.annotations_dir / task_id / "task.json"
+            if _task_file.exists():
+                try:
+                    _ds_id = load_json(_task_file).get("dataset_id") or ""
+                except Exception:
+                    _ds_id = ""   # 任务元数据异常：交给下面原有逻辑报错，这里不改行为
+                if _ds_id:
+                    guard_not_classify(self.datasets_dir / _ds_id, "export_labels")
             try:
                 task_dir = self.annotations_dir / task_id
                 task_file = task_dir / "task.json"

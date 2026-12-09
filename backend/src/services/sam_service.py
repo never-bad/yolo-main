@@ -23,7 +23,9 @@ import numpy as np
 
 from src.core.settings import settings
 from src.services.device_manager import get_best_device
-from src.services.annotation_service import AnnotationService, dataset_task, ensure_box_ids
+from src.services.annotation_service import (
+    AnnotationService, dataset_task, ensure_box_ids, guard_not_classify,
+)
 from src.utils.json_io import load_json, save_json_atomic
 
 
@@ -854,6 +856,10 @@ class SAMService:
         segment（含缺省兜底以外的显式声明）完全不受影响。
         任务→数据集解析失败时不加闸（保持旧行为，不因排障信息缺失改变产出）。
         """
+        # 分类数据集：预标注整体不适用 → 400（不是"关掉轮廓"）。必须在下面 try 之外调用：
+        # 那里 `except Exception` 会把闸门抛的 400 吞掉、当成"解析失败不加闸"继续跑，
+        # 于是分类数据集照样按 segment 出轮廓并写回标注 —— 正是要防的那种污染。
+        self._reject_classify_task(task_id)
         try:
             ds_id, _ = self._task_dataset_model(task_id)
             if not ds_id:
@@ -866,6 +872,22 @@ class SAMService:
         except Exception as e:
             print(f"task_gate: 解析数据集任务类型失败(不加闸): {e}")
         return cfg
+
+    def _reject_classify_task(self, task_id: str) -> None:
+        """任务所属数据集是分类（classify）时抛 HTTPException(400, 中文原因)。
+
+        分类数据集没有框也没有标注文件，AI 预标注（含批量/交互式）对它只会产出
+        "看不出类别"的错误框并污染标注目录。任务→数据集解析不到时静默放行，
+        与 _apply_task_type_gate 的旧口径一致（不因排障信息缺失改变行为）。
+        """
+        try:
+            ds_id, _ = self._task_dataset_model(task_id)
+        except Exception as e:  # noqa: BLE001
+            print(f"classify_gate: 解析任务数据集失败(不拦): {e}")
+            return
+        if not ds_id:
+            return
+        guard_not_classify(settings.DATASETS_DIR / ds_id, "prelabel")
 
     def _task_dataset_model(self, task_id: str) -> tuple:
         """标注任务 → (数据集 id, 数据集归属的模型/算法库 id)。"""
@@ -4041,6 +4063,9 @@ class SAMService:
         meta = await self._load_task_meta(task_id)
         if not meta:
             raise ValueError("Task not found")
+        # 分类数据集：批量预标注在**启动时**就拒绝（400），而不是等后台任务跑到 _run_batch
+        # 才抛 —— 那时路由已经返回了 batch_id，用户只能看到一个 status=error 的批次。
+        self._reject_classify_task(task_id)
         # 按 image_id 去重，与图片列表一致（历史任务可能因平铺图+划分目录重复收集同一张图）
         seen = set()
         items = []

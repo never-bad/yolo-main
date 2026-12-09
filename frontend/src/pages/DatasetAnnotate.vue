@@ -1095,11 +1095,11 @@ const getDatasetStatus = (dataset: any) => {
 // 数据集卡片上的任务类型徽标：detect=检测 / segment=分割 / obb=旋转框。
 // 后端 list_datasets 已统一暴露 task（存量无值兜底 detect），这里只做归一化和文案映射，
 // 避免同一份「detect/segment/obb → 中文」判断在两个页面各写一遍。
-const taskOf = (ds: any): 'detect' | 'segment' | 'obb' => {
+const taskOf = (ds: any): 'detect' | 'segment' | 'obb' | 'classify' => {
   const t = String(ds?.task || '').trim().toLowerCase()
-  return t === 'segment' || t === 'obb' ? t : 'detect'
+  return t === 'segment' || t === 'obb' || t === 'classify' ? t : 'detect'
 }
-const TASK_BADGE: Record<string, string> = { detect: '目标检测', segment: '实例分割', obb: '旋转框检测' }
+const TASK_BADGE: Record<string, string> = { detect: '目标检测', segment: '实例分割', obb: '旋转框检测', classify: '分类' }
 const taskBadgeLabel = (ds: any) => TASK_BADGE[taskOf(ds)]
 
 // 标注页只展示"已准备"的数据集（未准备无法创建标注任务）

@@ -167,6 +167,10 @@ async def auto_label(request: AutoLabelRequest):
         return await sam_service.auto_label(
             request.task_id, request.image_id, request.classes, request.conf, request.prompts
         )
+    except HTTPException:
+        # 结构闸门的 400（如"分类数据集不支持 AI 预标注"）原样透出：
+        # 下面的 `except Exception → 500` 会把 HTTPException 也吞成 500，只剩英文堆栈
+        raise
     except ValueError as e:
         raise HTTPException(404, str(e))
     except Exception as e:
@@ -182,6 +186,9 @@ async def interactive_label(request: InteractiveLabelRequest):
             request.task_id, request.image_id, request.classes,
             request.conf, request.prompts, request.region
         )
+    except HTTPException:
+        # 同上：分类数据集闸门的 400 不能被兜底成 500
+        raise
     except ValueError as e:
         raise HTTPException(404, str(e))
     except Exception as e:
@@ -254,6 +261,9 @@ async def batch_start(request: BatchStartRequest):
         return await sam_service.batch_auto_label(
             request.task_id, request.classes, request.conf, request.prompts
         )
+    except HTTPException:
+        # 结构闸门的 400 原样透出（否则被下面兜底成 500）
+        raise
     except ValueError as e:
         raise HTTPException(404, str(e))
     except Exception as e:

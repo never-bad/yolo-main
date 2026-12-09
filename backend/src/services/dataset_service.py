@@ -99,6 +99,22 @@ _CLASSIFY_BLOCK_REASONS = {
         "分类数据集的图片在 train/<类别>/ 下，导出的压缩包会是空的（只有 data.yaml）。"
         "按类别文件夹导出原图的能力正在开发中。"
     ),
+    # 标注/预标注三处入口（annotation_service.save_annotation / export_to_yolo、
+    # sam_service 预标注）共用：分类数据集没有标注这个概念，命中的后果不是"少个文件"，
+    # 而是在类别目录旁边凭空造出 annotations/ 或 labels/，让数据集结构半检测半分类。
+    "annotate": (
+        "分类数据集不支持标注：分类的标签就是图片所在的类别文件夹名，"
+        "没有框可画、也没有 labels/ 与 annotations/。保存标注会在数据集目录里新建 "
+        "annotations/ 并产出无人读取的标注文件。要修正图片类别请用「改类别」接口。"
+    ),
+    "export_labels": (
+        "分类数据集不支持导出 YOLO 标签：分类没有标注文件，导出只会在数据集目录里"
+        "凭空新建 labels/ 并写入标签，破坏 train/<类别>/ 结构。要训练请直接按类别文件夹导出。"
+    ),
+    "prelabel": (
+        "分类数据集不支持 AI 预标注：预标注会按检测/分割出框并写回标注文件，"
+        "分类数据集既没有框也没有标注文件，类别只由文件夹名决定。该能力正在开发中。"
+    ),
     "merge": (
         "分类数据集暂不支持合并：合并要求 images/ + labels/ + data.yaml 的 YOLO 结构，"
         "并按统一类别序号重写每个标注文件；分类数据集的类别就是文件夹名，"
@@ -633,6 +649,83 @@ CLASSIFY_LOOSE_TIP = (
 
 # 分类数据集在「非 split 模式」下不算类别文件夹的保留目录名（与旧 _prepare_classify_dataset 一致）
 _CLASSIFY_RESERVED_DIRS = {"images", "labels", "previews", "thumbnails", "__pycache__"}
+
+# 「改图片类别」时同名改名的最大尝试次数（原名 1 次 + "{类别}_{原名}" 1 次 + _1…_N）
+_RECLASSIFY_MAX_RENAME_TRIES = 999
+
+
+def _md5_of_file(path: Path, chunk: int = 1 << 20) -> str:
+    """流式算 md5（大图不整块读进内存）。用于移动后的内容一致性复核。"""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _move_file_no_overwrite(src: Path, dst: Path) -> str:
+    """把 src 搬到 dst，**任何路径都不覆盖已存在的 dst**；返回实际用的方式。
+
+    不靠"先 exists() 再 rename/move"（那是 TOCTOU：检查与移动之间目标可能被创建，
+    而 os.rename / shutil.move 在目标存在时是静默覆盖 —— 直接丢图）。用操作系统的
+    原子语义保证唯一性：
+
+      1) os.link(src, dst)：dst 已存在时抛 FileExistsError，绝不覆盖；成功后
+         os.remove(src) —— 同盘不复制数据，只多一个目录项。
+      2) link 不可用（跨盘 EXDEV / 文件系统不支持硬链接 / 无权限）→ 用
+         open(dst, "xb") 独占创建（O_EXCL）占位，成功才往里写；dst 已存在同样抛
+         FileExistsError。写失败就删掉这个半成品，源文件原封不动。
+
+    FileExistsError 一律原样抛给调用方（由调用方换下一个候选名），其他 OSError 也抛。
+    """
+    try:
+        os.link(str(src), str(dst))
+    except FileExistsError:
+        raise
+    except OSError as e:
+        logger.info(f"reclassify: 硬链接不可用（{e}），改用独占创建复制 {src} -> {dst}")
+    else:
+        try:
+            os.remove(str(src))
+        except OSError:
+            # 源删不掉（被占用等）：把刚建的链接删掉回滚，否则同一张图会同时挂在两个类别下
+            try:
+                os.remove(str(dst))
+            except OSError:
+                pass
+            raise
+        return "link"
+
+    if os.path.isdir(str(dst)):
+        # 同名的是个目录：Windows 上 open(...,'xb') 会报 PermissionError（看着像权限问题），
+        # 统一成 FileExistsError，让调用方按"名字已被占用"换下一个候选名。
+        # 只是把错误类型归一，唯一性仍由下面的 O_EXCL 保证。
+        raise FileExistsError(f"目标位置已是目录：{dst}")
+    try:
+        with open(str(dst), "xb") as fdst:   # 'x' = O_EXCL：目标存在直接 FileExistsError
+            with open(str(src), "rb") as fsrc:
+                shutil.copyfileobj(fsrc, fdst, 1 << 20)
+        shutil.copystat(str(src), str(dst))
+    except BaseException:
+        # 写到一半失败：删掉自己刚独占创建的半成品（不可能伤到别人的文件）
+        try:
+            os.remove(str(dst))
+        except OSError:
+            pass
+        raise
+    try:
+        os.remove(str(src))
+    except OSError:
+        # 同上：源删不掉就回滚，绝不留下"两个类别各一份"
+        try:
+            os.remove(str(dst))
+        except OSError:
+            pass
+        raise
+    return "copy"
 
 
 def _layout_parts(rel: str):
@@ -2100,6 +2193,233 @@ class DatasetService:
                     # train/val 同名类别合并计数
                     counts[name] = counts.get(name, 0) + n
         return counts
+
+    # ---- 分类数据集：改图片类别（本质是把图片移动到另一个类别文件夹）----
+
+    async def reclassify_classify_image(self, dataset_id: str, split: str, from_class: str,
+                                        filename: str, to_class: str) -> dict:
+        """把分类数据集里一张图从 from_class 类别改到 to_class 类别（= 移动文件）。
+
+        分类数据集的类别就是文件夹名，因此"改类别"没有元数据可写，唯一正确的做法是
+        把图片从 train/<旧类>/ 移到 train/<新类>/。所有校验都在移动之前完成（一个字节不动）。
+
+        拒绝已封板数据集：val/ 是按 train 类别分层抽出来的，train 里改类别后
+        train/val 的类别分布就对不上了（训练集与验证集的划分失效）。
+        """
+        if not dataset_id or any(c in dataset_id for c in ("/", "\\", "..")):
+            raise ValueError("数据集 id 非法")
+        dataset_dir = self.datasets_dir / dataset_id
+        meta_path = dataset_dir / "meta.json"
+        if not await asyncio.to_thread(lambda: meta_path.exists()):
+            raise ValueError(f"数据集不存在：{dataset_id}")
+        meta = await asyncio.to_thread(load_json, meta_path)
+        _ensure_stage_fields(meta)
+
+        if not _dataset_is_classify(dataset_dir, meta):
+            raise ValueError(
+                "该接口只服务分类（classify）数据集：分类的类别就是文件夹名，"
+                "改类别=移动类别文件夹里的图片。检测/分割/OBB 的类别在标注文件里，"
+                "不适用本接口。"
+            )
+        if meta.get("sealed_at") or meta.get("stage") == STAGE_SEALED:
+            raise ValueError(
+                "已封板的数据集不可修改类别，否则训练集与验证集的划分会失效"
+                "（val/ 是按 train 的类别分层抽出来的，train 里改类别后两边分布就对不上了）"
+            )
+
+        result = await asyncio.to_thread(
+            self._reclassify_classify_image_sync,
+            dataset_dir, meta_path, meta, split, from_class, filename, to_class,
+        )
+        try:
+            from src.db import shadow
+            await shadow.sync_dataset(dataset_id)
+        except Exception as e:  # noqa: BLE001
+            # 影子库同步失败不影响磁盘真值（meta.json 已落盘）
+            logger.warning(f"reclassify {dataset_id}: 影子库同步失败（不影响结果）：{e}")
+        return result
+
+    def _reclassify_classify_image_sync(self, dataset_dir: Path, meta_path: Path, meta: dict,
+                                        split: str, from_class: str, filename: str,
+                                        to_class: str) -> dict:
+        """reclassify 的同步实现：校验 → 移动 → 重算 class_counts → 落 meta。
+
+        移动用 os.link + 删源（同盘不复制数据）；硬链接不可用（跨盘 EXDEV / 文件系统
+        不支持）时降级为「open(dst,'xb') 独占创建 + 写 + 删源」。**任何路径都不覆盖
+        已存在的文件**：目标存在由 link / O_EXCL 原子抛出 FileExistsError，此时改名为
+        "{目标类别}_{原文件名}"，仍冲突追加 _1/_2…（上限 _RECLASSIFY_MAX_RENAME_TRIES）
+        ——规则与 _prepare_classify_dataset 的同名处理完全一致（那套规则已经让
+        image_id 唯一，这里自创另一套会让同一个数据集出现两种命名口径）。
+        移动后按 大小 + md5 复核内容，不一致即抛错（防"覆盖了却当成功"）。
+        """
+        split = str(split or "").strip()
+        if split not in ("train", "val"):
+            raise ValueError("split 仅支持 train 或 val")
+        from_class = str(from_class or "").strip()
+        to_class = str(to_class or "").strip()
+        filename = str(filename or "").strip()
+
+        def _bad_name(s: str) -> bool:
+            # 类别名/文件名必须是单层名字：不允许路径分隔符或 ..（否则可以跳出数据集目录）
+            return (not s or "/" in s or "\\" in s or s in (".", "..")
+                    or s.startswith(".") or s.lower() == "__macosx")
+
+        if _bad_name(from_class) or _bad_name(to_class):
+            raise ValueError("类别名非法（不能为空、不能含路径分隔符或以 . 开头）")
+        if _bad_name(filename):
+            raise ValueError("文件名非法（只能是单层文件名，不能含路径分隔符或以 . 开头）")
+        for side, name in (("源类别", from_class), ("目标类别", to_class)):
+            if name.lower() in _CLASSIFY_RESERVED_DIRS:
+                raise ValueError(f"{side}不是类别目录：{name} 是数据集的保留目录名")
+
+        if from_class == to_class:
+            # 不静默成功：源=目标时"目标已有同名文件"必然成立，会把自己的文件改名成
+            # "{类别}_{原名}"（image_id 就变了），这比报错更糟。直接 400 让前端别点。
+            raise ValueError("源类别与目标类别相同，无需修改")
+
+        src_dir = dataset_dir / split / from_class
+        dst_dir = dataset_dir / split / to_class
+        src = src_dir / filename
+        if not src_dir.is_dir():
+            raise ValueError(f"源类别目录不存在：{split}/{from_class}")
+        if not src.is_file():
+            raise ValueError(f"源文件不存在：{split}/{from_class}/{filename}")
+        if not dst_dir.is_dir():
+            # 不允许在这里新建类别目录：会造出"猫"和"猫 "这类分裂类别，训练时被当成两个类
+            existing = [p.name for p in self._iter_classify_subdirs(dataset_dir / split)]
+            raise ValueError(
+                f"目标类别不存在：{split}/{to_class}（不允许通过改类别接口新建类别，"
+                f"否则会出现「猫」「猫 」这类分裂类别）。{split}/ 下现有类别："
+                + ("、".join(existing) if existing else "（无）")
+            )
+
+        # 目标同名冲突 → 改名为 "{目标类别}_{原文件名}"，再冲突追加 _1/_2…
+        # 注意：taken 只是「已知占用」的快照，仅用于跳过明显撞车的名字以省 syscall；
+        # 它**不是**安全依据（快照可能过期），唯一性最终由 _move_file_no_overwrite 的
+        # 原子创建（link / O_EXCL）保证 —— 所以扫描失败也不能当成空目录继续跑。
+        taken = None
+        last_scan_err = None
+        for attempt in range(3):
+            try:
+                with os.scandir(dst_dir) as it:
+                    # name.lower() -> (大小, mtime_ns, inode)；顺便当"原有文件指纹"，
+                    # 移动后复查它们一个都没变 —— 覆盖了已有文件必然改掉这三项之一
+                    taken = {}
+                    for e in it:
+                        try:
+                            st = e.stat()
+                            taken[e.name.lower()] = (st.st_size, st.st_mtime_ns, st.st_ino)
+                        except OSError:
+                            taken[e.name.lower()] = None
+                break
+            except OSError as e:
+                last_scan_err = e
+                logger.warning(
+                    f"reclassify: 扫描目标目录 {split}/{to_class} 失败（第 {attempt + 1} 次）：{e}"
+                )
+                time.sleep(0.05)
+        if taken is None:
+            raise ValueError(
+                f"无法读取目标类别目录 {split}/{to_class}（{last_scan_err}），"
+                f"为避免覆盖已有文件已中止，未移动任何文件"
+            )
+
+        stem, suffix = Path(filename).stem, Path(filename).suffix
+        base = f"{to_class}_{stem}{suffix}"
+        base_stem, base_suffix = Path(base).stem, Path(base).suffix
+
+        def _candidates():
+            """候选名序列：原名 → {类别}_{原名} → {类别}_{原名}_1 … _N。"""
+            yield filename
+            yield base
+            for n in range(1, _RECLASSIFY_MAX_RENAME_TRIES + 1):
+                yield f"{base_stem}_{n}{base_suffix}"
+
+        # 移动前先记下原文件的大小与 md5，移动后逐项比对（只看"文件在不在"会放过覆盖）
+        try:
+            src_size = src.stat().st_size
+            src_md5 = _md5_of_file(src)
+        except OSError as e:
+            raise ValueError(f"读取源文件失败：{split}/{from_class}/{filename}（{e}）") from e
+
+        candidate, dst, link_mode = None, None, None
+        for cand in _candidates():
+            if cand.lower() in taken:
+                continue      # 快照已标记占用，换下一个（省一次系统调用）
+            target = dst_dir / cand
+            try:
+                mode = _move_file_no_overwrite(src, target)
+            except FileExistsError:
+                # 快照过期 / 竞态：目标确实存在。补进 taken，换下一个候选名，绝不覆盖
+                taken[cand.lower()] = None
+                logger.info(f"reclassify: {split}/{to_class}/{cand} 已存在，改用下一个候选名")
+                continue
+            candidate, dst, link_mode = cand, target, mode
+            break
+        if candidate is None:
+            raise ValueError(
+                f"目标目录 {split}/{to_class} 同名文件过多，"
+                f"已尝试 {_RECLASSIFY_MAX_RENAME_TRIES + 2} 个候选名仍冲突，无法自动改名"
+            )
+
+        # 复核：源没了、目标在、**内容一致**（大小 + md5）——只看前两条会把"覆盖了"当成功
+        problems = []
+        if not dst.is_file():
+            problems.append("目标文件不存在")
+        if src.exists():
+            problems.append("源文件仍然存在")
+        if not problems:
+            try:
+                dst_size, dst_md5 = dst.stat().st_size, _md5_of_file(dst)
+            except OSError as e:
+                dst_size, dst_md5 = -1, f"<读取失败: {e}>"
+            if dst_size != src_size:
+                problems.append(f"大小不一致（原 {src_size} B，现 {dst_size} B）")
+            if dst_md5 != src_md5:
+                problems.append(f"md5 不一致（原 {src_md5}，现 {dst_md5}）")
+        if not problems:
+            # 再查一层：目标目录里**移动前就有**的文件必须一个都没变。
+            # 只比对"目标 vs 源"抓不到一种覆盖 —— 覆盖进去的恰好就是源文件本身
+            # （内容天然一致），丢的是被覆盖的那张原图。指纹（大小+mtime+inode）能抓到。
+            try:
+                with os.scandir(dst_dir) as it:
+                    now = {}
+                    for e in it:
+                        try:
+                            st = e.stat()
+                            now[e.name.lower()] = (st.st_size, st.st_mtime_ns, st.st_ino)
+                        except OSError:
+                            now[e.name.lower()] = None
+            except OSError as e:
+                problems.append(f"移动后无法复查目标目录（{e}）")
+            else:
+                changed = [
+                    name for name, fp in taken.items()
+                    if fp is not None and name != candidate.lower() and now.get(name) != fp
+                ]
+                if changed:
+                    problems.append(
+                        "目标目录里原有的文件被改动/覆盖：" + "、".join(sorted(changed)[:5])
+                    )
+        if problems:
+            raise ValueError(
+                f"移动后校验失败：{split}/{from_class}/{filename} → "
+                f"{split}/{to_class}/{candidate}（{'；'.join(problems)}）"
+            )
+        logger.info(
+            f"reclassify: 移动方式={link_mode}，已校验大小 {src_size} B / md5 {src_md5}"
+        )
+
+        # class_counts 一律按目录实时重算（不手写 ±1 累加：手抄的账迟早和磁盘对不上）
+        counts = self._classify_class_counts(dataset_dir)
+        meta["class_counts"] = counts
+        meta.pop("class_counts_stale", None)
+        save_json_atomic(meta_path, meta)
+
+        src_rel = f"{split}/{from_class}/{filename}"
+        dst_rel = f"{split}/{to_class}/{candidate}"
+        logger.info(f"classify reclassify {dataset_dir.name}: {src_rel} -> {dst_rel}")
+        return {"ok": True, "from": src_rel, "to": dst_rel, "class_counts": counts}
 
     def _is_standard_structure(self, root_dir: Path) -> bool:
         """判断数据集是否已是标准结构（images/{train,val,test} 至少一个划分非空）

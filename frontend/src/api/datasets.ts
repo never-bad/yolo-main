@@ -85,6 +85,23 @@ export const getDatasetTree = async (datasetId: string) => {
   return data
 }
 
+/** 分类（classify）数据集改图片类别：本质是把图片从 `{split}/{from_class}/` 移动到 `{split}/{to_class}/`。
+ *  后端拒绝已封板数据集、不存在的目标类别（400 + 中文 detail）；目标同名时自动改名并回在 `to` 里。 */
+export interface ReclassifyResult {
+  ok: boolean
+  from: string                       // 例如 "train/猫/001.jpg"
+  to: string                         // 例如 "train/狗/狗_001.jpg"（同名冲突时已改名）
+  class_counts: Record<string, number>
+}
+
+export const reclassifyClassifyImage = async (
+  datasetId: string,
+  payload: { split: 'train' | 'val'; from_class: string; filename: string; to_class: string }
+): Promise<ReclassifyResult> => {
+  const { data } = await api.post(`/datasets/${datasetId}/classify/reclassify`, payload)
+  return data
+}
+
 export const updateDataset = async (datasetId: string, request: UpdateDatasetRequest) => {
   const { data } = await api.put(`/datasets/${datasetId}`, request)
   return data

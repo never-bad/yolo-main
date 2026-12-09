@@ -966,6 +966,8 @@ function lifecycleOf(d: any): Lifecycle {
 
 function mainActionOf(d: any): { label: string; to: string } {
   const lc = lifecycleOf(d)
+  // 分类数据集同样走「去标注」：/annotate?dataset_id=xxx 的 beforeEnter 守卫会按 task 分发到
+  // 分类标注页（看图改类别，无画框）。这里不再特判 classify，避免与数据集页两个入口文案打架。
   switch (lc.key) {
     case 'todo': case 'annotating': case 'failed':
       return { label: '去标注', to: `/annotate?dataset_id=${d.dataset_id}` }

@@ -196,6 +196,40 @@ async def prepare_dataset(dataset_id: str, request: PrepareRequest):
         raise
     return result
 
+class ReclassifyImageRequest(BaseModel):
+    """分类数据集改图片类别请求。
+
+    字段全 Optional：缺字段/传空值时由服务层统一给中文 400（而不是 pydantic 的 422 英文校验错误），
+    与同文件其它业务错误口径一致。
+    """
+    split: Optional[str] = None       # train | val
+    from_class: Optional[str] = None  # 源类别（当前所在的类别文件夹名）
+    filename: Optional[str] = None    # 图片文件名（含扩展名，单层名字）
+    to_class: Optional[str] = None    # 目标类别（必须是已存在的类别文件夹）
+
+@router.post("/{dataset_id}/classify/reclassify")
+async def reclassify_classify_image(dataset_id: str, request: ReclassifyImageRequest):
+    """改图片类别（分类数据集）：把一张图从 from_class 类别移动到 to_class 类别。
+
+    分类的类别就是文件夹名，所以本接口本质是「移动文件」，不写任何标注/meta 类别字段；
+    成功后按目录实时重算 meta.class_counts 并返回，最终落盘路径见响应 to。
+    - 已封板数据集拒绝（train/val 划分会失效）
+    - 目标类别必须已存在（不允许借此新建类别，防止「猫」「猫 」类别分裂）
+    - 目标已有同名文件时自动改名为「{目标类别}_{原文件名}」（与 prepare 同名规则一致）
+    """
+    try:
+        return await dataset_service.reclassify_classify_image(
+            dataset_id,
+            request.split,
+            request.from_class,
+            request.filename,
+            request.to_class,
+        )
+    except (DatasetValidationError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+
 @router.get("")
 async def list_datasets():
     """列出所有数据集"""
