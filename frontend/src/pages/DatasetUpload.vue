@@ -1323,21 +1323,66 @@ const sealMsg = (res: any, head: string) => {
   return `${head}\n导出分割轮廓 ${s.segment_boxes} 个，data.yaml 已标记 task: segment${extra}`
 }
 
-// ===== 分类（classify）数据集封板前置闸门 =====
-// 分类数据集的类别真值只存在于文件夹名（train/猫/001.jpg），封板要按标注把图片重新划分成
-// train/val/test 并逐图生成 YOLO txt —— 这种目录重组会让类别永久丢失。后端已在
-// dataset_service._CLASSIFY_BLOCK_REASONS 里 400 拒绝，这里前置拦掉：用户不必先白填一遍
-// 划分比例、也不必等一次失败往返。「强制封板」是绕过数量门槛的后备通道，更容易把分类数据
-// 搞坏，同样拦死（force 分支在 sealDatasetItem 的 catch 里，被这里一并短路）。
-const CLASSIFY_SEAL_BLOCKED =
-  '分类数据集暂不支持封板：类别信息只存在于文件夹名里，重组会丢失。按类别重新划分的功能正在开发中。'
+// ===== 分类（classify）数据集封板：按类别 8:2 固定划分，比例不问用户 =====
+// 分类的类别真值只存在于文件夹名（train/猫/001.jpg）里，封板由后端按每类 8:2 重新划分
+// train/val 并生成**新数据集**（响应带 new_id，id 会变），所以前端：
+//   1) 不弹「输入划分比例」，只弹一次确认；
+//   2) 不提供「强制封板」后路（分类没有数量门槛，force 只会把类别数据搞坏）；
+//   3) 成功后必须刷新列表 —— 旧 id 那一行已经失效。
 const isClassifyDataset = (d: any) => String(d?.task || '').trim().toLowerCase() === 'classify'
+
+// 每类 8:2 预估（与后端同规则：验证集 = ceil(每类张数 × 20%)，至少 1 张，训练集至少留 1 张）
+const classifySplitPlan = (d: any): Array<{ name: string, total: number, train: number, val: number }> => {
+  const counts = d?.class_counts || {}
+  return Object.keys(counts).map((name) => {
+    const total = Number(counts[name]) || 0
+    const val = Math.min(Math.max(Math.ceil(total * 0.2), 1), Math.max(total - 1, 0))
+    return { name, total, train: total - val, val }
+  })
+}
+
+// 分类封板确认文案：能拿到 class_counts 就摆真实数字，拿不到只讲规则，不编数
+const classifySealConfirmText = (d: any) => {
+  const head = '将按每个类别 8:2 划分：每类抽取约 20% 图片作为验证集（至少留 1 张在训练集）。'
+  const plan = classifySplitPlan(d)
+  if (!plan.length) return `${head}确定封板？`
+  const lines = plan.map((p) => `${p.name} ${p.total} 张 → 训练 ${p.train} / 验证 ${p.val}`).join('；')
+  return `${head}\n按当前分布预计：${lines}\n确定封板？`
+}
+
+// 分类封板成功提示：把后端返回的 class_splits 念出来，如「猫 训练 1 / 验证 1，狗 训练 1 / 验证 1」
+const classifySealResultText = (res: any, oldId = '') => {
+  const sp = res?.class_splits
+  const newId = String(res?.new_id || '')
+  const tail = newId && newId !== oldId ? `\n新数据集：${newId}` : ''
+  const parts = (sp && typeof sp === 'object')
+    ? Object.keys(sp).map((k) => {
+        const s: any = (sp as any)[k] || {}
+        return `${k} 训练 ${Number(s.train ?? 0)} / 验证 ${Number(s.val ?? 0)}`
+      })
+    : []
+  if (!parts.length) return `封板完成：数据集已按每类 8:2 重新划分${tail}`
+  return `封板完成：${parts.join('，')}${tail}`
+}
 
 // 封板（标注不完整时后端拒绝，可走强制封板 = 时间窗口兜底）
 const sealDatasetItem = async (d: any) => {
-  // 分类数据集：直接提示，不弹划分比例、不发请求（强制封板也不放行）
+  // 分类数据集：独立路径 —— 比例固定 8:2（不问用户），失败不提供 force 兜底
   if (isClassifyDataset(d)) {
-    showToast(CLASSIFY_SEAL_BLOCKED, 'info', 6000)
+    if (!(await showConfirm(classifySealConfirmText(d)))) return
+    sealingDataset.value = d.dataset_id
+    try {
+      const res = await sealDst(d.dataset_id, false)
+      showToast(classifySealResultText(res, d.dataset_id), 'success', 6000)
+    } catch (e: any) {
+      // 分类没有 force 这条后路（如「每类只有 1 张图」「已封板」）：直接展示后端原因
+      if (!e?.__toastShown) {
+        showToast('封板失败：' + (normalizeDetail(e?.response?.data?.detail) || e?.message || '未知错误'), 'error', 6000)
+      }
+    } finally {
+      sealingDataset.value = null
+      await loadDatasets()   // new_id ≠ 旧 id，不刷新这一行就是「死 id」
+    }
     return
   }
   // 数量门槛提示（#6）：标注中且数量未达门槛 → 明确提示差额，避免封板被后端拒绝
@@ -1370,8 +1415,9 @@ const sealDatasetItem = async (d: any) => {
     showToast(sealMsg(res, '封板成功'), 'info', 4000)
   } catch (e: any) {
     const msg = normalizeDetail(e?.response?.data?.detail) || e?.message || '封板失败'
-    // 后端业务闸门（如分类数据集、类别未对齐）拒绝时没有再问「强制封板」的意义：
-    // 直接展示后端原因，避免用户点了 force 再挨一次同样的拒绝。
+    // 后端业务闸门（类别未对齐等）拒绝时没有再问「强制封板」的意义：直接展示原因。
+    // 分类现在有独立分支、走不到这里；保留「分类数据集/暂不支持」判定是为了兜底
+    // （旧后端 / 列表接口缺 task 字段时会被误判成非分类），免得再多挨一次同样的拒绝。
     if (msg.includes('分类数据集') || msg.includes('暂不支持')) {
       if (!e?.__toastShown) showToast('封板被拦截：' + msg, 'error', 6000)
       return

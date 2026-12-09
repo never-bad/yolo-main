@@ -1078,12 +1078,51 @@ async function onMainAction(d: any) {
   if (lc.key === 'pending') await sealAction(d)
 }
 
+// 分类（classify）封板：每类 8:2 固定划分，比例不问用户（后端返回 new_id + class_splits）
+// 预估规则与后端一致：验证集 = ceil(每类张数 × 20%)，至少 1 张，训练集至少留 1 张
+function classifySplitPlan(d: any): Array<{ name: string, total: number, train: number, val: number }> {
+  const counts = d?.class_counts || {}
+  return Object.keys(counts).map((name) => {
+    const total = Number(counts[name]) || 0
+    const val = Math.min(Math.max(Math.ceil(total * 0.2), 1), Math.max(total - 1, 0))
+    return { name, total, train: total - val, val }
+  })
+}
+
+function classifySealConfirmMsg(d: any): string {
+  const head = '将按每个类别 8:2 划分：每类抽取约 20% 图片作为验证集（至少留 1 张在训练集）。'
+  const plan = classifySplitPlan(d)
+  if (!plan.length) return `${head}4 张图 → 训练 2 张 / 验证 2 张。确定封板？`
+  const lines = plan.map((p) => `${p.name} ${p.total} 张 → 训练 ${p.train} / 验证 ${p.val}`).join('；')
+  return `${head}\n按当前分布预计：${lines}\n确定封板？`
+}
+
+function classifySealResultMsg(res: any, oldId = ''): string {
+  const sp = res?.class_splits
+  const newId = String(res?.new_id || '')
+  const tail = newId && newId !== oldId ? `\n新数据集：${newId}` : ''
+  const parts = (sp && typeof sp === 'object')
+    ? Object.keys(sp).map((k) => {
+        const s: any = (sp as any)[k] || {}
+        return `${k} 训练 ${Number(s.train ?? 0)} / 验证 ${Number(s.val ?? 0)}`
+      })
+    : []
+  if (!parts.length) return `封板完成：数据集已按每类 8:2 重新划分${tail}`
+  return `封板完成：${parts.join('，')}${tail}`
+}
+
 async function sealAction(d: any) {
-  // 分类数据集：类别真值只在文件夹名里，封板要重组目录并生成 YOLO txt → 类别会永久丢失，
-  // 后端 400 已拒（未见 task 字段的旧响应按非分类照常走）。这里前置拦掉，不弹确认、不发请求；
-  // 未达门槛时会自动走 force 分支，同样必须拦（force 更能把分类数据搞坏）。
+  // 分类数据集：按每类 8:2 固定划分（不问比例），失败不提供 force 兜底
   if (String(d?.task || '').trim().toLowerCase() === 'classify') {
-    showToast('分类数据集暂不支持封板：类别信息只存在于文件夹名里，重组会丢失。按类别重新划分的功能正在开发中。', 'info', 6000)
+    if (!(await showConfirm(classifySealConfirmMsg(d)))) return
+    try {
+      const res: any = await sealDataset(d.dataset_id, false)
+      showToast(classifySealResultMsg(res, d.dataset_id), 'success', 6000)
+      // 封板产出的是新数据集（new_id ≠ 旧 id），旧行已失效 → 必须刷新本页数据集列表
+      await refresh()
+    } catch (e: any) {
+      if (!e?.__toastShown) showToast('封板失败：' + (normalizeDetail(e?.response?.data?.detail) || e?.message || '未知错误'), 'error', 6000)
+    }
     return
   }
   const cnt = Number(d.label_count || 0)

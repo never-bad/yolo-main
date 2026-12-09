@@ -2,6 +2,7 @@ import json
 import zipfile
 import tarfile
 import shutil
+import math
 import asyncio
 import time
 import threading
@@ -74,14 +75,12 @@ class AlignmentConfirmRequired(Exception):
 #   - 会改目录结构 / 移动删除图片 / 依赖 labels|annotations 的 → 拦（400 + 中文原因）
 #   - 只写 meta 字段、整删数据集、只读统计预览的 → 放行（不进本闸门）
 _CLASSIFY_BLOCK_REASONS = {
-    "seal": (
-        "分类数据集暂不支持封板：封板要按标注把图片重新划分成 train/val/test 并逐图生成 YOLO txt，"
-        "而分类数据集的类别信息只存在于文件夹名里，这类重组会让类别永久丢失。"
-        "按类别文件夹重新划分（含验证集）的能力正在开发中，当前请勿对分类数据集封板。"
-    ),
+    # 注意：这里**没有** "seal" —— 分类封板已实现（按类别分层硬链接出 val），
+    # 走 seal_dataset 里的独立分支 `_seal_classify_dataset`，不进本闸门。
     "seal_backfill": (
-        "分类数据集暂不支持封板：补生成封板产物同样是按标注重新划分并生成 YOLO txt，"
-        "分类数据集没有标注文件、类别只在文件夹名里。该能力正在开发中，当前请勿对分类数据集封板。"
+        "分类数据集暂不支持封板产物补生成：补生成仍是按标注重新划分并逐图生成 YOLO txt，"
+        "分类数据集没有标注文件、类别只在文件夹名里，重跑会把已划好的 train/val 覆盖掉。"
+        "分类封板本身已是确定性划分（硬链接，可复现），不存在需要自愈的半成品状态。"
     ),
     "set_as_test_set": (
         "分类数据集暂不支持划分测试集：设为测试集要把图片移入 images/test 并重写 labels/test，"
@@ -3511,7 +3510,11 @@ class DatasetService:
         if not await asyncio.to_thread(lambda: mp.exists()):
             return {"healed": False, "reason": "dataset_not_found"}
         meta = await asyncio.to_thread(load_json, mp)
-        # 分类数据集闸门：自愈通道会重新生成 train/val/test 划分与 YOLO txt，classify 不能走
+        # 分类数据集闸门：自愈通道会重新生成 train/val/test 划分与 YOLO txt，classify 不能走。
+        # 判断依据：分类封板本身是确定性硬链接划分（一次性、可复现），没有"产物生成到一半"
+        # 这种需要自愈的中间态；而 _backfill_seal_artifacts 只认 annotations/*.json 与
+        # labels/*.txt（分类两者皆无，必然 ValueError），并在成功时重建 images/{split}
+        # 与 labels/{split} —— 对分类只会把已划好的 train/val 冲掉。故继续拦，属兜底机制不扩到分类。
         require_not_classify(ds_dir, "seal_backfill", meta)
         if meta.get("stage") != STAGE_SEALED:
             return {"healed": False, "reason": "not_sealed"}
@@ -4515,6 +4518,307 @@ class DatasetService:
         except Exception:
             return False
 
+    # ---------- 分类（classify）数据集封板 ----------
+    # 分类数据集的标签就是「类别=文件夹名」（train/猫/001.jpg → 猫），没有 labels/、annotations/，
+    # 所以封板不能走检测那条「按标注分层 + 每图生成 YOLO txt」的路子，而是：
+    #   train/<类别>/ 里按文件名排序后**等距抽取**若干张 → 移动到 val/<类别>/ 同名文件
+    # 三条硬约束：
+    #   1) 移动语义（train/val 必须互斥）：选中 val 的图先 os.link(src, dst) 建硬链接，
+    #      成功后立即 os.remove(src) 删掉 train 里的原名 —— 最终只有 val 下这一个名字，
+    #      但 inode 复用、磁盘上仍只有一份数据。link 失败（跨盘/文件系统不支持）降级
+    #      shutil.move（同样是移动，不是复制）。**绝不允许 copy2**：既占双份空间，
+    #      又让同一 inode 同时出现在 train/ 与 val/ —— ultralytics 分类训练会把两边当
+    #      独立数据集扫描，val 变成 train 的子集，验证集彻底失效（数据泄漏）。
+    #   2) 确定性：等距抽取而非随机，同一数据集重复封板（含恢复备份后重跑）结果完全一致，
+    #      出问题可复现、可对账；随机划分在"同一批数据两种划分"时无法解释指标差异；
+    #   3) 一次性：已封板再请求直接 400，不做 v2/v3 —— 在已抽过 val 的 train 上再抽一次
+    #      会把 train 继续掏空，且旧的 val 副本还在，二次分层的类别分布不可解释。
+    CLASSIFY_DEFAULT_VAL_RATIO = 0.2
+
+    async def _seal_classify_dataset(self, dataset_id: str, dataset_dir: Path, meta_path: Path,
+                                     meta: dict, split_ratio: dict | None) -> dict:
+        """分类数据集封板：按类别分层把图移动到 val/ + 重写 data.yaml + 更名（名=id）。"""
+        # 1) 只允许封板一次（先于任何文件操作判定，保证 400 时一个字节都没动）
+        if (meta.get("sealed_at")
+                or meta.get("stage") == STAGE_SEALED
+                or re.search(r"_v\d+$", str(dataset_id or ""))):
+            raise ValueError("该分类数据集已封板，不支持重复封板")
+        if meta.get("status") != "prepared":
+            raise ValueError("数据集尚未准备（需先执行准备操作），无法封板")
+
+        # 2) 验证集比例：显式传入优先，缺省 0.2。不沿用 meta.split_ratio 的 7/1.5/1.5 ——
+        #    那是检测的三分划分口径，分类只切 train/val 两段，套过来只有 0.15 且语义不同。
+        val_ratio = self.CLASSIFY_DEFAULT_VAL_RATIO
+        if isinstance(split_ratio, dict) and split_ratio.get("val") is not None:
+            try:
+                val_ratio = float(split_ratio["val"])
+            except (TypeError, ValueError):
+                val_ratio = self.CLASSIFY_DEFAULT_VAL_RATIO
+        val_ratio = min(max(val_ratio, 0.01), 0.9)
+
+        payload = await asyncio.to_thread(self._seal_classify_split, dataset_dir, meta, val_ratio)
+
+        # 3) 落 meta（stage/status 沿用检测封板同一套字段，不自造状态名）
+        model_code = meta.get("model_id") or ""
+        if model_code:
+            try:
+                mcfg = load_json(settings.REGISTRY_DIR / model_code / "model.json")
+                model_code = mcfg.get("model_code") or model_code
+            except Exception:  # noqa: BLE001
+                pass
+        seal_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        meta["sealed_at"] = datetime.now().isoformat()
+        meta["sealed_version_count"] = 1
+        meta["sealed_version"] = "v1"
+        meta["sealed_out"] = str(dataset_dir.relative_to(settings.DATA_DIR))
+        meta["display_name"] = f"{model_code}_{seal_ts}_v1" if model_code else f"ds_v1"
+        # split_ratio 记「实际用的比例」（原先的 7/1.5/1.5 是检测口径，分类只用 train/val）
+        meta["split_ratio"] = {"train": round(1 - val_ratio, 3), "val": round(val_ratio, 3)}
+        meta["class_splits"] = payload["class_splits"]
+        meta["class_counts"] = payload["class_counts"]
+        meta["image_count"] = payload["total"]
+        meta["sealed_split"] = payload  # 与检测同键，前端/训练读同一处
+        meta["stage"] = STAGE_SEALED
+        meta.pop("seal_skipped_reason", None)
+        await asyncio.to_thread(save_json_atomic, meta_path, meta)
+
+        # 4) 封板即更名（名=id）：archive / parent_dataset_id 的同步在更名函数里统一修
+        new_id = meta.get("display_name")
+        if new_id and new_id != dataset_id:
+            meta = await self._rename_dataset_identity(dataset_id, new_id)
+            logger.info(f"classify dataset {dataset_id} sealed + renamed -> {new_id}")
+        else:
+            from src.db import shadow
+            await shadow.sync_dataset(dataset_id)
+        # 响应专用字段（改名后 meta 已落盘，这里只影响返回体）：前端据此提示「新数据集：xxx」，
+        # 否则封板后旧 id 失效，页面拿着一行死 id 什么都点不动。
+        meta["new_id"] = meta.get("dataset_id") or new_id
+        logger.info(
+            f"classify dataset {dataset_id} sealed: "
+            f"class_splits={payload['class_splits']} mode={payload['link_mode']}"
+        )
+        return meta
+
+    def _seal_classify_split(self, dataset_dir: Path, meta: dict, val_ratio: float) -> dict:
+        """按类别分层把验证集**移动**到 val/（train/val 互斥）+ 重写 data.yaml。纯同步，交给线程跑。
+
+        移动实现：os.link(src, dst) 成功 → os.remove(src)，inode 复用、只占一份磁盘；
+        link 失败降级 shutil.move(src, dst)。绝不用 copy2（会占双份且 train/val 重叠）。
+
+        返回可落 meta 的封板结果；任何"无法划分"的情形在**写文件之前**抛 ValueError；
+        移动中途失败 / 复核断言失败都会回滚到移动前状态再抛错。
+        """
+        train_dir = dataset_dir / "train"
+        if not train_dir.is_dir():
+            raise ValueError("分类数据集缺少 train/ 目录：分类数据集应为 train/<类别>/<图片> 结构")
+        yaml_path = dataset_dir / "data.yaml"
+        base_cfg = {}
+        if yaml_path.exists():
+            try:
+                base_cfg = _load_yaml(yaml_path) or {}
+            except Exception:  # noqa: BLE001
+                base_cfg = {}
+        if not isinstance(base_cfg, dict):
+            base_cfg = {}
+
+        # 1) 逐类别统计 + 规划要抽几张（只读，不落盘）
+        plan = []          # [(类别名, [图片 path 有序], n_val, 计划抽中的 path 列表)]
+        class_counts = {}
+        total_images = 0
+        for cd in sorted(self._iter_classify_subdirs(train_dir), key=lambda p: p.name):
+            if cd.name.lower() in _CLASSIFY_RESERVED_DIRS:
+                continue
+            files = self._classify_images_in(cd, dataset_dir)  # 已按文件名排序
+            n = len(files)
+            if n == 0:
+                continue
+            class_counts[cd.name] = n
+            total_images += n
+            # n == 1 时 n_val 必须为 0（全靠这一张训练，抽走就 train 为空）
+            n_val = 0 if n <= 1 else int(math.ceil(n * val_ratio))
+            if n - n_val < 1:
+                n_val = n - 1
+            if n_val > 0:
+                # 等距抽取：stride = n // n_val，第 i 个取 files[i*stride]
+                stride = max(n // n_val, 1)
+                picks = [files[min(i * stride, n - 1)] for i in range(n_val)]
+            else:
+                picks = []
+            plan.append((cd.name, files, n_val, picks))
+        if not plan:
+            raise ValueError("分类数据集的 train/ 下没有类别文件夹（或类别目录里没有图片），无法封板")
+
+        # 2) 全部类别都分不出验证集 → 拒绝封板，且不改动任何文件
+        if sum(p[2] for p in plan) == 0:
+            raise ValueError("每个类别都只有 1 张图，无法划分验证集。请每类至少补到 2 张")
+
+        # 3) 建 val/<类别>/，把选中的图**移动**过去：
+        #    os.link(src, dst) 成功后立刻 os.remove(src) —— 磁盘仍只占一份（inode 复用），
+        #    但 train 里不再有这个文件名，train/val 互斥；link 失败降级 shutil.move。
+        #    先做冲突预检（val 下已有同名残留 = 潜在泄漏），一个字节都不动就拒绝。
+        val_root = dataset_dir / "val"
+        conflicts = [
+            f"{cname}/{src.name}"
+            for cname, _files, _nv, picks in plan
+            for src in picks
+            if (val_root / cname / src.name).exists()
+        ]
+        if conflicts:
+            raise ValueError(
+                "封板中止：val/ 下已存在同名文件（历史残留，继续会形成 train/val 重叠）："
+                + ", ".join(conflicts[:5])
+            )
+
+        link_ok, move_ok = 0, 0
+        moved = []        # [(src, dst, "link"|"move")] —— 回滚用
+        created_dirs = []  # 本次新建的目录，回滚时只删空目录
+
+        def _rollback() -> None:
+            """把已移动的文件搬回 train（link 路径保持 inode 不变），再做空目录清理。"""
+            for src, dst, kind in reversed(moved):
+                try:
+                    if src.exists() or not dst.exists():
+                        continue
+                    if kind == "link":
+                        os.link(str(dst), str(src))
+                        os.remove(str(dst))
+                    else:
+                        shutil.move(str(dst), str(src))
+                except OSError as re_err:  # noqa: BLE001
+                    logger.error(f"classify seal rollback failed {dst} -> {src}: {re_err}")
+            for d in reversed(created_dirs):
+                try:
+                    d.rmdir()   # 只在空目录时成功，非空保留
+                except OSError:
+                    pass
+
+        try:
+            for cname, _files, _n_val, picks in plan:
+                if not picks:
+                    continue
+                out_dir = val_root / cname
+                if not out_dir.is_dir():
+                    if not val_root.exists():
+                        created_dirs.append(val_root)
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    created_dirs.append(out_dir)
+                for src in picks:
+                    dst = out_dir / src.name
+                    try:
+                        os.link(str(src), str(dst))   # 硬链接：inode 复用，不占额外空间
+                    except OSError as e:              # 跨盘 / 文件系统不支持 → 移动（不是复制）
+                        logger.info(f"classify seal: hardlink 失败（{e}），降级移动 {cname}/{src.name}")
+                        shutil.move(str(src), str(dst))
+                        move_ok += 1
+                        moved.append((src, dst, "move"))
+                    else:
+                        # 移动语义关键一步：删掉 train 里的原名，保证同一 inode 只在一个 split 下
+                        os.remove(str(src))
+                        link_ok += 1
+                        moved.append((src, dst, "link"))
+        except Exception:
+            _rollback()
+            raise
+
+        mode = "hardlink" if move_ok == 0 else ("move" if link_ok == 0 else "mixed")
+
+        # 4) 复核（防泄漏硬断言）：train 减 n_val、val 得 n_val、两侧文件名/inode 交集为空、
+        #    总数守恒。任一不满足 → 回滚到移动前状态再抛错，绝不落一个重叠的 val。
+        train_after, val_after = {}, {}
+        problem = None
+        for cname, _files, n_val, _p in plan:
+            c_train = train_dir / cname
+            c_val = val_root / cname
+            t_names = [p.name for p in self._classify_images_in(c_train, dataset_dir)]
+            v_names = (
+                [p.name for p in self._classify_images_in(c_val, dataset_dir)]
+                if c_val.is_dir() else []
+            )
+            train_after[cname] = len(t_names)
+            val_after[cname] = len(v_names)
+            if val_after[cname] != n_val:
+                problem = f"val/{cname} 实际 {val_after[cname]} 张，应为 {n_val} 张"
+                break
+            if train_after[cname] != class_counts[cname] - n_val:
+                problem = (
+                    f"train/{cname} 移动后 {train_after[cname]} 张，"
+                    f"应为 {class_counts[cname] - n_val} 张（封板前 {class_counts[cname]}）"
+                )
+                break
+            overlap = sorted(set(t_names) & set(v_names))
+            if overlap:
+                problem = f"{cname} 的 train/val 仍存在同名文件（数据泄漏）：{overlap[:5]}"
+                break
+
+        if problem is None:
+            counts_train = sum(train_after.values())
+            counts_val = sum(val_after.values())
+            if counts_train + counts_val != total_images:
+                problem = (
+                    f"图片总数不守恒：train {counts_train} + val {counts_val} "
+                    f"!= 封板前 {total_images}（有图丢失）"
+                )
+        if problem is None:
+            def _inodes(root: Path) -> dict:
+                out = {}
+                if not root.is_dir():
+                    return out
+                for p in self._classify_images_in(root, dataset_dir):
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    out[(st.st_dev, st.st_ino)] = str(p.relative_to(dataset_dir))
+                return out
+
+            t_in, v_in = _inodes(train_dir), _inodes(val_root)
+            shared = set(t_in) & set(v_in)
+            if shared:
+                sample = [f"{t_in[k]} <-> {v_in[k]}" for k in list(shared)[:3]]
+                problem = f"train 与 val 存在相同 inode（同一文件被两个 split 引用）：{sample}"
+        if problem:
+            _rollback()
+            raise ValueError(f"封板中止并已回滚：{problem}")
+
+        # 5) 重写 data.yaml：nc / names / task / path 原样保留，train/val 指向类别目录
+        names = base_cfg.get("names") or meta.get("classes") or list(class_counts.keys())
+        nc = base_cfg.get("nc") if base_cfg.get("nc") is not None else len(names)
+        new_cfg = {}
+        if "path" in base_cfg:
+            new_cfg["path"] = base_cfg["path"]      # 现有 data.yaml 是 path: .，原样保留
+        new_cfg["train"] = "train"
+        new_cfg["val"] = "val"
+        new_cfg["nc"] = nc
+        new_cfg["names"] = list(names)
+        new_cfg["task"] = base_cfg.get("task") or "classify"
+        _save_yaml(yaml_path, new_cfg)
+
+        # class_splits 记「移动后的真实张数」：train = 复核得到的实际剩余数，val = 实际落盘数，
+        # 不用 class_counts - n_val 推算（跳过/冲突时推算值会和磁盘对不上）。
+        class_splits = {
+            cname: {"train": train_after[cname], "val": val_after[cname]}
+            for cname, _files, _nv, _p in plan
+        }
+        train_total = sum(train_after.values())
+        val_total = sum(val_after.values())
+        return {
+            "total": total_images,
+            "counts": {"train": train_total, "val": val_total, "test": 0},
+            "class_splits": class_splits,
+            "class_counts": class_counts,
+            "names": list(names),
+            "nc": nc,
+            "task": "classify",
+            "ratios": {"train": round(1 - val_ratio, 3), "val": round(val_ratio, 3)},
+            "link_mode": mode,
+            "link_count": link_ok,
+            "move_count": move_ok,
+            "copy_count": 0,
+            "copy_classes": [],
+            "val_skipped_existing": [],
+            "yaml": new_cfg,
+        }
+
     async def seal_dataset(self, dataset_id: str, force: bool = False, split_ratio: dict = None) -> dict:
         """封板：先标注后封板，封板 = 数量✓ + 标注✓ + 校验✓（数据链路阶段E）
         
@@ -4533,10 +4837,12 @@ class DatasetService:
         meta = await asyncio.to_thread(load_json, meta_path)
         _ensure_stage_fields(meta)
 
-        # 分类数据集闸门：必须在「幂等返回 / 补产物 / 划分 / 变更名(名=id)」之前拦下。
-        # 历史事故：classify 数据集点强制封板 → 产物生成被 force 吞掉 → 只打了 sealed 标
-        # 并整体改名，备份指针仍指旧名，回退通道断了。
-        require_not_classify(dataset_dir, "seal", meta)
+        # 分类数据集放行封板，但走**独立**通道：按类别分层硬链接出 val（不动原图、不生成 txt），
+        # 不走下面检测那条「标注✓ + 按标注分层 + 每图 txt + label_guard」的流程。
+        # 其余结构闸门（set-as-test-set/validate/export-original/merge/bind/approve/seal_backfill）
+        # 对 classify 继续拦，判据不变。
+        if _dataset_is_classify(dataset_dir, meta):
+            return await self._seal_classify_dataset(dataset_id, dataset_dir, meta_path, meta, split_ratio)
 
         if meta["stage"] == STAGE_SEALED:
             # B-21：产物齐全但历史标记残留（曾因字典冲突/force 终止过封板，
@@ -4808,6 +5114,23 @@ class DatasetService:
         new_zip = settings.UPLOADS_DIR / f"{new_id}.zip"
         if old_zip.exists() and not new_zip.exists():
             os.rename(str(old_zip), str(new_zip))
+        elif not old_zip.exists() and not new_zip.exists():
+            logger.warning(
+                f"rename {old_id} -> {new_id}: 原始上传包 {old_zip.name} 已不在 uploads，"
+                "archive 将只改指针（文件本就不存在，去掉名后指回旧名更糟）"
+            )
+
+        # 2.5) 备份指针跟随（老 bug 修复，对所有任务类型生效）：
+        #   - meta["archive"] 原先只改了磁盘上的 zip 文件名，字段还写着 {old}.zip →
+        #     更名后 archive 指向一个不存在的文件；「导出原始包 / 回退备份」直接 404。
+        #     真实事故：head_shoulder_..._v1 的 archive=ds_20260918_104516.zip，uploads 里已无此文件。
+        #   - parent_dataset_id 原先只在上层封板分支里 setdefault，更名后没跟着落；
+        #     它是「血缘起点」，必须等于改名前的 dataset_id。
+        if meta.get("archive"):
+            meta["archive"] = f"{new_id}.zip"
+        if not meta.get("parent_dataset_id"):
+            meta["parent_dataset_id"] = old_id
+        save_json_atomic(mp, meta)
 
         # 3) 标注任务绑定跟随（task.json 里的 dataset_id）
         if settings.ANNOTATIONS_DIR.exists():
@@ -5851,9 +6174,10 @@ class DatasetService:
                 continue
             meta = await asyncio.to_thread(load_json, meta_path)
             _ensure_stage_fields(meta)
-            # 分类数据集不参与自动封板：自动封板走 seal_dataset(force=True)，会被同一道
-            # 分类闸门拒绝（用户看不到提示），只会每轮轮询刷一条失败日志，故这里直接跳过。
-            # 手动封板仍由 seal_dataset 的闸门返回 400 中文原因。
+            # 分类数据集不参与自动封板：分类封板是**一次性**语义（封完即改名、且不支持 v2/v3），
+            # 由用户在看得到 train/val 结果时手动触发；自动封板走 seal_dataset(force=True)
+            # 会在后台悄悄把目录改名，用户再点封板只会拿到"已封板"400。
+            # 且分类数据集 has_labels/label_count 恒为 False，本就不满足下方 has_anno 门槛。
             if str(meta.get("task") or "").strip().lower() == "classify":
                 continue
             if meta.get("role") == "test":  # B-44：测试集不走时间窗自动封板
