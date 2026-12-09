@@ -19,10 +19,12 @@
           <button type="button" :class="{ on: uploadTask === 'detect' }" @click="uploadTask = 'detect'">检测（水平框）</button>
           <button type="button" :class="{ on: uploadTask === 'segment' }" @click="uploadTask = 'segment'">分割（轮廓）</button>
           <button type="button" :class="{ on: uploadTask === 'obb' }" @click="uploadTask = 'obb'">旋转框（OBB）</button>
+          <button type="button" :class="{ on: uploadTask === 'classify' }" @click="uploadTask = 'classify'">分类（整图打标）</button>
         </div>
         <small class="form-hint">
           决定标签的读法与写法：旋转框与分割四边形在标签文件里同形（9 列），必须靠这里声明区分。
           包内 data.yaml 带 task 时会自动识别，但仍以这里的选择为准；纯图片无标注的包也按此类型进入标注流程。
+          分类数据集按「类别文件夹」上传，文件夹名即类别名（如 猫/001.jpg、狗/002.jpg），不含标注文件；分类暂不支持标注。
         </small>
       </div>
       <div class="form-group">
@@ -164,9 +166,12 @@
           <div class="dataset-header">
             <h3 class="dataset-name" @click="viewDataset(dataset)" title="点击查看数据集文件夹结构">
               {{ dsTitle(dataset) }}
+              <span v-if="dataset.task === 'classify'" class="badge badge-classify" title="分类（整图打标）数据集：类别 = 上传时的文件夹名">分类</span>
               <span v-if="bucketBadge(dataset).text" :class="'badge ' + bucketBadge(dataset).cls">{{ bucketBadge(dataset).text }}</span>
               <span v-if="validationBadge(dataset).text" :class="'badge ' + validationBadge(dataset).cls" :title="validationBadge(dataset).tip">{{ validationBadge(dataset).text }}</span>
               <span v-if="alignmentBadge(dataset).text" :class="'badge ' + alignmentBadge(dataset).cls" :title="alignmentBadge(dataset).tip">{{ alignmentBadge(dataset).text }}</span>
+              <!-- 准备失败态：仅 status==='failed' 显示（'uploaded' = 还没准备，不算失败），红色标签便于一眼识别 -->
+              <span v-if="dataset.status === 'failed'" class="badge badge-prepare-failed" title="上次「准备」未成功，点右侧「准备」可重试">准备失败</span>
             </h3>
             <div class="dataset-actions">
               <button 
@@ -198,8 +203,9 @@
                 v-if="dataset.status === 'prepared'"
                 @click="goAnnotate(dataset)"
                 class="secondary"
-                title="打开该数据集的标注任务（无任务自动创建，直达标注页）"
-              >去标注</button>
+                :disabled="dataset.task === 'classify'"
+                :title="dataset.task === 'classify' ? '分类数据集暂不支持标注，下一步开放' : '打开该数据集的标注任务（无任务自动创建，直达标注页）'"
+              >{{ dataset.task === 'classify' ? '去标注（暂不支持）' : '去标注' }}</button>
               <button
                 v-if="validationBadge(dataset).text"
                 @click="revalidateItem(dataset)"
@@ -306,9 +312,12 @@
             </div>
           </div>
           <p v-if="dataset.sealed_at">封板时间: {{ formatTime(dataset.sealed_at) }}</p>
+          <!-- 准备失败原因：直接铺在卡片上（一行省略，悬停看全文），不让用户去别处找 -->
+          <p v-if="dataset.status === 'failed' && dataset.prepare_error" class="ds-prepare-error" :title="dataset.prepare_error">准备失败原因: {{ dataset.prepare_error }}</p>
           <p v-if="dataset.image_count">图片数: {{ dataset.image_count }}<span v-if="dataset.stage === 'annotating' && !dataset.bucket_archived && thresholdForModel(datasetLibraryId(dataset)) > 0" style="color:#b26a00;font-size:0.8rem">（待封板 {{ dataset.image_count }} / {{ thresholdForModel(datasetLibraryId(dataset)) }} 张{{ dataset.image_count < thresholdForModel(datasetLibraryId(dataset)) ? `，还差 ${thresholdForModel(datasetLibraryId(dataset)) - dataset.image_count} 张` : '' }}）</span></p>
           <p v-if="dataset.label_count">标签数: {{ dataset.label_count }}</p>
           <p v-if="dataset.classes">类别: {{ dataset.classes.join(', ') }}</p>
+          <p v-if="dataset.task === 'classify' && classDistText(dataset)">类别分布: {{ classDistText(dataset) }}</p>
           <p v-if="dataset.annotation_task_id" class="auto-task-hint">
               ✓ 已自动创建标注任务（{{ dataset.annotation_task_id }}）→ 点「去标注」直接标注
             </p>
@@ -339,6 +348,14 @@
             <div class="stat-item">
               <span class="stat-label">状态</span>
               <span class="stat-value">{{ viewerDetail?.status || viewingDataset.status }}</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">任务类型</span>
+              <span class="stat-value">{{ taskLabel(viewerDetail || viewingDataset) }}</span>
+            </div>
+            <div class="stat-item" v-if="classDistText(viewerDetail || viewingDataset)">
+              <span class="stat-label">类别分布</span>
+              <span class="stat-value">{{ classDistText(viewerDetail || viewingDataset) }}</span>
             </div>
             <div class="stat-item" v-if="viewerDetail?.image_count || viewingDataset.image_count">
               <span class="stat-label">图片数</span>
@@ -553,6 +570,7 @@ import { downloadFile } from '@/utils/download'
 import { dsTitle } from '@/utils/dsDisplay'
 import { showConfirm, showPrompt } from '@/composables/useDialog'
 import { showToast } from '@/utils/toast'
+import { normalizeDetail } from '@/api/axios'
 import FolderTree from '@/components/FolderTree.vue'
 import LibraryCreateModal from '@/components/LibraryCreateModal.vue'
 import ClassAlignConfirmDialog from '@/components/ClassAlignConfirmDialog.vue'
@@ -565,7 +583,7 @@ const uploadLibraryId = ref('')   // 导入时必选的归属算法库（库根�
 const libraryTouched = ref(false) // 点过上传但没选库 → 显示红字提示
 const createLibraryOpen = ref(false)
 const uploadMode = ref<'train' | 'test'>('train')  // B-47：上传目的（训练集 / 测试集）
-const uploadTask = ref<'detect' | 'segment' | 'obb'>('detect')  // 任务类型（必选，默认检测）：OBB 与分割标签同形，靠声明区分
+const uploadTask = ref<'detect' | 'segment' | 'obb' | 'classify'>('detect')  // 任务类型（必选，默认检测）：OBB 与分割标签同形，靠声明区分；classify=按类别文件夹上传
 // B-50：上传结果改为任务卡列表——每次上传一张卡，新上传不挤旧卡（撤销/泄漏 verdict 各自独立）
 interface UploadTaskCard {
   datasetId: string
@@ -975,12 +993,14 @@ const toggleDir = (node: any) => {
 }
 
 const FILE_IMG_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp']
+// 后端返回的 ext 可能带点（如 ".jpg"），统一去掉点并转小写
+const normalizeExt = (ext?: string) => (ext || '').replace(/^\./, '').toLowerCase()
 
 // 点击文件：图片直接预览，文本读取内容
 const openFile = async (node: any) => {
   filePreview.value = node
   filePreviewContent.value = ''
-  filePreviewIsImage.value = FILE_IMG_EXTS.includes((node.ext || '').toLowerCase())
+  filePreviewIsImage.value = FILE_IMG_EXTS.includes(normalizeExt(node.ext))
   if (filePreviewIsImage.value) return
   try {
     const res = await fetch('/prod-api/static/' + node.path)
@@ -1047,6 +1067,15 @@ const bucketBadge = (d: any) => {
     return { text: 'A包', cls: 'badge-a' }
   }
   return { text: '', cls: '' }
+}
+
+// 任务类型展示（分类数据集第一步：只在数据集页展示，标注/训练仍走原逻辑）
+const TASK_LABELS: Record<string, string> = { detect: '检测', segment: '分割', obb: '旋转框', classify: '分类' }
+const taskLabel = (d: any) => TASK_LABELS[d?.task] || '检测'
+// 分类数据集类别分布：{"猫":12,"狗":8} → "猫 12 / 狗 8"
+const classDistText = (d: any) => {
+  const counts = d?.class_counts || {}
+  return Object.keys(counts).map((k) => `${k} ${counts[k]}`).join(' / ')
 }
 
 // P2-3：标注校验徽标——后端 label_validation 为 failed 时卡片显示红色徽标，
@@ -1294,8 +1323,23 @@ const sealMsg = (res: any, head: string) => {
   return `${head}\n导出分割轮廓 ${s.segment_boxes} 个，data.yaml 已标记 task: segment${extra}`
 }
 
+// ===== 分类（classify）数据集封板前置闸门 =====
+// 分类数据集的类别真值只存在于文件夹名（train/猫/001.jpg），封板要按标注把图片重新划分成
+// train/val/test 并逐图生成 YOLO txt —— 这种目录重组会让类别永久丢失。后端已在
+// dataset_service._CLASSIFY_BLOCK_REASONS 里 400 拒绝，这里前置拦掉：用户不必先白填一遍
+// 划分比例、也不必等一次失败往返。「强制封板」是绕过数量门槛的后备通道，更容易把分类数据
+// 搞坏，同样拦死（force 分支在 sealDatasetItem 的 catch 里，被这里一并短路）。
+const CLASSIFY_SEAL_BLOCKED =
+  '分类数据集暂不支持封板：类别信息只存在于文件夹名里，重组会丢失。按类别重新划分的功能正在开发中。'
+const isClassifyDataset = (d: any) => String(d?.task || '').trim().toLowerCase() === 'classify'
+
 // 封板（标注不完整时后端拒绝，可走强制封板 = 时间窗口兜底）
 const sealDatasetItem = async (d: any) => {
+  // 分类数据集：直接提示，不弹划分比例、不发请求（强制封板也不放行）
+  if (isClassifyDataset(d)) {
+    showToast(CLASSIFY_SEAL_BLOCKED, 'info', 6000)
+    return
+  }
   // 数量门槛提示（#6）：标注中且数量未达门槛 → 明确提示差额，避免封板被后端拒绝
   const imgN = Number(d.image_count || 0)
   const minN = thresholdForModel(datasetLibraryId(d))
@@ -1325,14 +1369,20 @@ const sealDatasetItem = async (d: any) => {
     const res = await sealDst(d.dataset_id, false, { train: t, val: v, test: te })
     showToast(sealMsg(res, '封板成功'), 'info', 4000)
   } catch (e: any) {
-    const msg = e.response?.data?.detail || e.message
+    const msg = normalizeDetail(e?.response?.data?.detail) || e?.message || '封板失败'
+    // 后端业务闸门（如分类数据集、类别未对齐）拒绝时没有再问「强制封板」的意义：
+    // 直接展示后端原因，避免用户点了 force 再挨一次同样的拒绝。
+    if (msg.includes('分类数据集') || msg.includes('暂不支持')) {
+      if (!e?.__toastShown) showToast('封板被拦截：' + msg, 'error', 6000)
+      return
+    }
     const force = await showConfirm(`${msg}\n\n是否需要强制封板（时间窗口兜底，跳过标注完成条件）？`)
     if (force) {
       try {
         const res2 = await sealDst(d.dataset_id, true, { train: t, val: v, test: te })
         showToast(sealMsg(res2, '强制封板成功'), 'info', 4000)
       } catch (e2: any) {
-        if (!e2?.__toastShown) showToast('封板失败: ' + (e2.response?.data?.detail || e2.message), 'error', 4000)
+        if (!e2?.__toastShown) showToast('封板失败: ' + (normalizeDetail(e2?.response?.data?.detail) || e2?.message), 'error', 4000)
       }
     }
   } finally {
@@ -1362,6 +1412,25 @@ const canPrepare = (d: any) => !!d && d.status !== 'prepared' && !isFrozen(d)
 const canReprepare = (d: any) =>
   !!d && d.status === 'prepared' && !isFrozen(d) && Number(d.annotated_count || 0) === 0
 
+// 准备失败原因（可直接展示给用户）：优先用后端 detail（中文业务原因），
+// 其次区分网络异常 / 服务端异常，避免把裸状态码或 axios 英文 message 甩给用户
+const prepareFailReason = (error: any): string => {
+  const detail = normalizeDetail(error?.response?.data?.detail)
+  if (detail) return detail
+  if (!error?.response) return '网络异常或请求超时'
+  return '服务端异常，可稍后点「准备」重试'
+}
+
+// 上传失败原因（可直接展示给用户）：与 prepareFailReason 同构，但兜底文案针对「上传」场景
+// （不能出现「点准备重试」这类误导）。优先后端 detail——上传前结构校验失败是 400 + 中文原因，
+// 例如「分类数据集必须按类别文件夹上传：应形如 猫/001.jpg、狗/002.jpg…」
+const uploadFailReason = (error: any): string => {
+  const detail = normalizeDetail(error?.response?.data?.detail)
+  if (detail) return detail
+  if (!error?.response) return '网络异常或请求超时'
+  return '服务端异常，请稍后重试'
+}
+
 const prepareItem = async (d: any, reprepare = false) => {
   const ok = await showConfirm(
     reprepare
@@ -1374,7 +1443,8 @@ const prepareItem = async (d: any, reprepare = false) => {
     await prepareDst(d.dataset_id)
     showToast('准备完成！', 'success')
   } catch (e: any) {
-    if (!e?.__toastShown) showToast('准备失败: ' + (e.response?.data?.detail || e.message), 'error', 4000)
+    // 后端业务校验失败已改为 400 + 中文 detail（拦截器不弹 4xx），这里直接把原因展示给用户
+    if (!e?.__toastShown) showToast('准备失败：' + prepareFailReason(e), 'error', 5000)
   } finally {
     preparingDataset.value = null
     loadDatasets()
@@ -1542,17 +1612,26 @@ const uploadFile = async () => {
       loadUploadModels()
     } catch (error: any) {
       task.prepareFailed = true  // B-51：准备失败保留卡片（撤销入口），不自动消失
-      if (!error?.__toastShown) showToast('准备失败: ' + (error.response?.data?.detail || error.message), 'error', 4000)
+      // 字节上传本身已成功，文案必须区分「已上传，但准备失败」，并直接展示后端的中文原因。
+      // toast 是单例（新提示覆盖旧提示），所以这里不看 __toastShown：拦截器那句会被这句覆盖，不会叠两条。
+      showToast('已上传，但准备失败：' + prepareFailReason(error), 'error', 6000)
+      loadDatasets()  // 刷新列表，让卡片带上 status=failed / prepare_error 的失败态
     } finally {
       preparingIds.value.delete(result.dataset_id)
     }
   } catch (error: any) {
     // 用户主动取消：不弹「上传失败」，清理提示由 cancelUploadFlow 给出
     if (uploadCancelled.value || controller.signal.aborted) return
-    if (!error?.__toastShown) showToast('上传失败: ' + (error.response?.data?.detail || error.message), 'error', 4000)
+    // 上传阶段被拒（如结构校验 400）：后端没有创建任何数据集记录，
+    // 因此这里不跳转、不 loadDatasets()（否则会去刷一条不存在的记录）、不清空已选压缩包
+    // （用户改完目录结构可直接重传）。文案固定「上传未成功：<原因>」，绝不出现「已上传」。
+    if (!error?.__toastShown) showToast('上传未成功：' + uploadFailReason(error), 'error', 6000)
   } finally {
+    // 成功 / 失败 / 取消 / 被拒 都会走到这里：必须复位上传口，
+    // 否则 400 返回后按钮会卡在「上传中...」（进度条只在 uploading 时显示，一并归零）
     uploading.value = false
     uploadAbort.value = null
+    uploadPercent.value = 0
   }
 }
 
@@ -2062,12 +2141,33 @@ onActivated(() => {
   color: #1e7e4a;
   border: 1px solid #9ed4b4;
 }
+/* 分类数据集标识（第一步：仅建库+类别识别，标注未开放） */
+.badge-classify {
+  background: #e3edfb;
+  color: #1f4e8c;
+  border: 1px solid #a9c6ec;
+}
 /* P2-3：标注校验失败徽标（悬浮看明细） */
 .badge-invalid {
   background: #f8d7da;
   color: #842029;
   border: 1px solid #f1aeb5;
   cursor: help;
+}
+/* 准备失败徽标（红色，区别于「校验✗」「未归属」等其它状态徽标） */
+.badge-prepare-failed {
+  background: #fdecea;
+  color: #c62828;
+  border: 1px solid #f0b8b1;
+}
+/* 卡片内直接展示的准备失败原因：一行省略，超长悬停 title 看全文 */
+.dataset-item p.ds-prepare-error {
+  color: #c62828;
+  font-size: 0.8rem;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ===== P1-5/P2-1：数据集列表筛选栏 ===== */

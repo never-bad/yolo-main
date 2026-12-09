@@ -55,8 +55,10 @@ const emit = defineEmits<{
 const toggleDir = (node: TreeNode) => emit('toggle-dir', node)
 const openFile = (node: TreeNode) => emit('open-file', node)
 
+const normalizeExt = (ext?: string) => (ext || '').replace(/^\./, '').toLowerCase()
+
 const isImage = (node: TreeNode) =>
-  ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(node.ext || '')
+  ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(normalizeExt(node.ext))
 
 const caretText = (node: TreeNode) => {
   if (node.type !== 'dir') return ''

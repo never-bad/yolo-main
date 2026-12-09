@@ -167,8 +167,9 @@ def rect_to_obb(x1: float, y1: float, x2: float, y2: float) -> list:
 def dataset_task(dataset_dir) -> str:
     """读数据集声明的任务类型：meta.json 的 task 优先，其次根 data.yaml 的 task。
 
-    归一化为 detect / segment / obb 三者之一；读不到或非法值一律 detect（存量默认）。
+    归一化为 detect / segment / obb / classify 四者之一；读不到或非法值一律 detect（存量默认）。
     这是标签行读法的唯一判据——OBB 与分割四边形同形，绝不能靠猜。
+    classify（整图分类）没有标签行，仅供上层展示与标注入口护栏判断。
     """
     d = Path(dataset_dir)
     # meta.json 优先；缺失/损坏不能挡住 data.yaml 兜底（load_json 缺文件会抛异常）
@@ -177,7 +178,7 @@ def dataset_task(dataset_dir) -> str:
         if mp.exists():
             meta = load_json(mp) or {}
             t = str(meta.get("task") or "").strip().lower()
-            if t in ("detect", "segment", "obb"):
+            if t in ("detect", "segment", "obb", "classify"):
                 return t
     except Exception:
         pass
@@ -186,7 +187,7 @@ def dataset_task(dataset_dir) -> str:
         if yp.exists():
             y = _load_yaml(yp) or {}
             t = str(y.get("task") or "").strip().lower()
-            if t in ("detect", "segment", "obb"):
+            if t in ("detect", "segment", "obb", "classify"):
                 return t
     except Exception:
         pass
@@ -857,6 +858,12 @@ class AnnotationService:
     
     async def create_task(self, dataset_id: str, version: str, classes: list):
         """创建标注任务"""
+        # 分类数据集暂不支持标注（第一步只做建库+类别识别）：明确前置拦截为业务错误
+        # （ValueError → 路由转 400），避免落到下方"未找到 images 目录"的 500/误导文案。
+        # 拦在开头：不建任务目录、不播种标注，保证"点了也不会产生半成品任务"。
+        if dataset_task(self.datasets_dir / dataset_id) == "classify":
+            raise ValueError("分类数据集暂不支持标注")
+
         task_id = f"task_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         task_dir = self.annotations_dir / task_id
         

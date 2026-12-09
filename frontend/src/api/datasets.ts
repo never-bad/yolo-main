@@ -12,7 +12,7 @@ export interface UpdateDatasetRequest {
 export const uploadDataset = async (
   file: File, modelId: string,
   onProgress?: (percent: number) => void,
-  options?: { uploadId?: string; signal?: AbortSignal; role?: 'train' | 'test'; task?: 'detect' | 'segment' | 'obb' }
+  options?: { uploadId?: string; signal?: AbortSignal; role?: 'train' | 'test'; task?: 'detect' | 'segment' | 'obb' | 'classify' }
 ) => {
   const formData = new FormData()
   formData.append('file', file)

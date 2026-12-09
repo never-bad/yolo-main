@@ -29,8 +29,8 @@ export const normalizeDetail = (detail: any): string => {
 
 // 全局错误兜底拦截器：
 // - 无 response（网络断开 / 超时 ECONNABORTED）→ 弹「网络异常」轻提示
-// - 5xx（服务端错误）→ 弹「服务端错误：detail」轻提示
-// - 4xx 一律不弹不标记，仍由各页面自己的 catch 按业务语义提示
+// - 5xx（服务端错误）→ 弹「服务端错误：detail」轻提示（detail 优先，没有才用通用文案）
+// - 4xx 一律不弹不标记，仍由各页面自己的 catch 按业务语义提示（prepare 的 400 中文原因走页面提示）
 // 弹过的错误打 __toastShown 标记，供页面 catch 与 main.ts 的 unhandledrejection 兜底去重。
 // 只标记不吞错：原样 Promise.reject 上抛。
 api.interceptors.response.use(
@@ -40,8 +40,10 @@ api.interceptors.response.use(
       showToast('网络异常或请求超时，请检查服务状态', 'error', 4000)
       err.__toastShown = true
     } else if (err.response.status >= 500) {
+      // 有 detail 优先展示后端给的原因（后端业务/系统异常已改为返回中文 detail）；
+      // 拿不到 detail（网关 502 返回 HTML、空响应等）才退化成通用文案，不再把裸状态码甩给用户。
       const detail = normalizeDetail(err.response.data?.detail)
-      showToast('服务端错误：' + (detail || err.response.status), 'error', 4000)
+      showToast(detail ? '服务端错误：' + detail : '服务端错误，请稍后重试或联系管理员', 'error', 4000)
       err.__toastShown = true
     }
     return Promise.reject(err)

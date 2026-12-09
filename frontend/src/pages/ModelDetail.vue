@@ -768,6 +768,7 @@ import { listTrainJobs } from '@/api/train'
 import ClassAlignConfirmDialog from '@/components/ClassAlignConfirmDialog.vue'
 import { deleteModelWithGuard, showConfirm, showPrompt } from '@/composables/useDialog'
 import { showToast } from '@/utils/toast'
+import { normalizeDetail } from '@/api/axios'
 
 const route = useRoute()
 const modelId = String(route.params.modelId)
@@ -1078,6 +1079,13 @@ async function onMainAction(d: any) {
 }
 
 async function sealAction(d: any) {
+  // 分类数据集：类别真值只在文件夹名里，封板要重组目录并生成 YOLO txt → 类别会永久丢失，
+  // 后端 400 已拒（未见 task 字段的旧响应按非分类照常走）。这里前置拦掉，不弹确认、不发请求；
+  // 未达门槛时会自动走 force 分支，同样必须拦（force 更能把分类数据搞坏）。
+  if (String(d?.task || '').trim().toLowerCase() === 'classify') {
+    showToast('分类数据集暂不支持封板：类别信息只存在于文件夹名里，重组会丢失。按类别重新划分的功能正在开发中。', 'info', 6000)
+    return
+  }
   const cnt = Number(d.label_count || 0)
   const within = sealMinImages.value > 0 && cnt >= sealMinImages.value
   const msg = `数据集 ${d.dataset_id} 共 ${cnt} 张标注，${within ? '达到封板门槛，确认封板？' : `未达到封板门槛（${sealMinImages.value} 张），确认强制封板？`}`
@@ -1087,7 +1095,7 @@ async function sealAction(d: any) {
     showToast('已封板：数据集将作为该模型的训练数据（只读）。', 'info', 4000)
     await refresh()
   } catch (e: any) {
-    if (!e?.__toastShown) showToast('封板失败：' + (e?.response?.data?.detail || e?.message), 'error', 4000)
+    if (!e?.__toastShown) showToast('封板失败：' + (normalizeDetail(e?.response?.data?.detail) || e?.message), 'error', 4000)
   }
 }
 

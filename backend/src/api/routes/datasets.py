@@ -1,11 +1,16 @@
 import asyncio
+import logging
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from typing import Optional, Dict, List
-from src.services.dataset_service import DatasetService, AlignmentConfirmRequired
+from src.services.dataset_service import (
+    DatasetService, AlignmentConfirmRequired, DatasetValidationError,
+)
 from src.services.model_service import ModelService
 from src.core.settings import settings
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
 dataset_service = DatasetService()
@@ -102,8 +107,16 @@ async def bind_dataset_model(dataset_id: str, request: BindModelRequest):
             dataset_id, root_id, root_id, request.force, request.alignment_decisions
         )
     except AlignmentConfirmRequired as e:
-        # 换库触发类别对齐 needs_confirm：409 返回报告，前端弹确认框后重发带 decisions 的请求
-        return JSONResponse(status_code=409, content=e.report)
+        # 换库触发类别对齐 needs_confirm：409 返回报告，前端弹确认框后重发带 decisions 的请求。
+        # 报告本体（status / pairs / canonical_names / summary）原样透出，只补一条中文 detail，
+        # 因为 e.report 以前并不存在（异常类没定义该属性）→ AttributeError → 500，
+        # 而那时 meta 里已写入「待确认」标记，用户既没拿到确认框也走不下去。
+        body = dict(e.report or {})
+        body.setdefault(
+            "detail",
+            "当前类别和算法库的类别对不上，需要先确认类别映射，才能更换归属算法库。",
+        )
+        return JSONResponse(status_code=409, content=body)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"dataset_id": dataset_id, "model_id": result.get("model_id")}
@@ -138,8 +151,8 @@ async def upload_dataset(
     if role not in (None, "train", "test"):
         raise HTTPException(400, "role 仅支持 train / test")
 
-    if task not in (None, "detect", "segment", "obb"):
-        raise HTTPException(400, "task 仅支持 detect / segment / obb")
+    if task not in (None, "detect", "segment", "obb", "classify"):
+        raise HTTPException(400, "task 仅支持 detect / segment / obb / classify")
 
     if not model_id:
         raise HTTPException(400, "请先选择该数据集归属的算法库（没有合适的库请先新建算法库）")
@@ -161,12 +174,26 @@ async def cancel_upload(request: CancelUploadRequest):
 
 @router.post("/{dataset_id}/prepare")
 async def prepare_dataset(dataset_id: str, request: PrepareRequest):
-    """准备数据集：解压、校验、生成配置"""
-    result = await dataset_service.prepare_dataset(
-        dataset_id, 
-        request.split_ratio, 
-        request.classes
-    )
+    """准备数据集：解压、校验、生成配置
+
+    失败分两类（不再一律 500）：
+    - 业务校验失败（用户上传的包不符合要求，如分类数据集没按类别文件夹上传）→ 400 + 原始中文原因，
+      同时把 status=failed / prepare_error / prepare_failed_at 写回 meta，前端可直接展示错因；
+    - 意料之外的异常 → 仍为 500，但这里 logger.exception 记下完整堆栈便于排查。
+    """
+    try:
+        result = await dataset_service.prepare_dataset(
+            dataset_id,
+            request.split_ratio,
+            request.classes
+        )
+    except DatasetValidationError as e:
+        # 先写回失败态（内部已 try/except，不会覆盖下面的 400），再返回可读原因
+        await dataset_service.mark_prepare_failed(dataset_id, str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        logger.exception(f"prepare {dataset_id}: unexpected error")
+        raise
     return result
 
 @router.get("")
@@ -301,6 +328,10 @@ async def set_dataset_as_test_set(dataset_id: str, request: SetAsTestSetRequest)
         return await dataset_service.set_as_test_set(dataset_id, request.force)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except HTTPException:
+        # 分类数据集等结构闸门抛的 400 必须原样透出：不能被下面的兜底 Exception
+        # 转成 500（原先 `except Exception → 500` 会吞掉业务拒绝原因）
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -313,6 +344,9 @@ async def reseal_dataset_as_test_set(dataset_id: str):
         return await dataset_service.reseal_test_set(dataset_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except HTTPException:
+        # 同上：结构闸门的 400 原样透出
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()

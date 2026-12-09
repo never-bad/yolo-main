@@ -37,12 +37,112 @@ from src.services.annotation_service import (
 logger = logging.getLogger(__name__)
 
 
+class DatasetValidationError(ValueError):
+    """「准备数据集」阶段可预期的业务校验失败：用户上传的包不符合要求。
+
+    与系统异常（IO/解压/编码等意外错误）区分开：路由层只捕获本类，转
+    HTTP 400 + 中文原因（而不是原先的 500），并把失败态（status=failed /
+    prepare_error / prepare_failed_at）写回 meta，让前端能直接提示错在哪。
+
+    继承 ValueError 是为了兼容历史上按 ValueError 处理的调用方。
+    """
+
+
 class AlignmentConfirmRequired(Exception):
     """改算法库归属时，数据集类别对新库标签字典为 needs_confirm，需人工确认后才放行。
 
     .report 即 class_alignment 报告（含 pairs / canonical_names / summary），
     供路由转 409 让前端弹出逐类确认框；此时归属尚未切换。
+
+    注意：report 必须由构造函数落成实例属性 —— 直接 raise 一个裸 Exception 子类时
+    `e.report` 不存在，路由 `JSONResponse(content=e.report)` 会抛 AttributeError → 500，
+    而此时 meta 里已写入「待确认」标记，用户拿到 500 后既没法弹确认框也没法回退。
     """
+
+    def __init__(self, report: dict):
+        super().__init__("类别对齐需要人工确认")
+        self.report = report
+
+
+# ===== 分类（classify）数据集结构闸门 =====
+# 分类数据集的标签就是「文件夹名」（train/猫/001.jpg → 类=猫），磁盘上没有 labels/、
+# 没有 annotations/。任何「拍平目录 / 重组文件 / 按 labels 校验 / 按标注重新划分」的动作
+# 都会让类别信息永久丢失（目录一改名或一并平，类别真值就没了），因此这些写操作必须在
+# **碰任何文件之前**拒绝，而不是按检测的逻辑跑一遍留下半成品。
+#
+# 判断原则：
+#   - 会改目录结构 / 移动删除图片 / 依赖 labels|annotations 的 → 拦（400 + 中文原因）
+#   - 只写 meta 字段、整删数据集、只读统计预览的 → 放行（不进本闸门）
+_CLASSIFY_BLOCK_REASONS = {
+    "seal": (
+        "分类数据集暂不支持封板：封板要按标注把图片重新划分成 train/val/test 并逐图生成 YOLO txt，"
+        "而分类数据集的类别信息只存在于文件夹名里，这类重组会让类别永久丢失。"
+        "按类别文件夹重新划分（含验证集）的能力正在开发中，当前请勿对分类数据集封板。"
+    ),
+    "seal_backfill": (
+        "分类数据集暂不支持封板：补生成封板产物同样是按标注重新划分并生成 YOLO txt，"
+        "分类数据集没有标注文件、类别只在文件夹名里。该能力正在开发中，当前请勿对分类数据集封板。"
+    ),
+    "set_as_test_set": (
+        "分类数据集暂不支持划分测试集：设为测试集要把图片移入 images/test 并重写 labels/test，"
+        "分类数据集没有 labels/ 且类别只在文件夹名里，移动后会丢失类别。该能力正在开发中。"
+    ),
+    "reseal_test_set": (
+        "分类数据集暂不支持测试集重封板：重封板会重建 images/test 与 labels/test，"
+        "分类数据集没有标注文件、类别只在文件夹名里。该能力正在开发中。"
+    ),
+    "validate": (
+        "分类数据集没有标注文件，完整性校验（labels/*.txt 的 YOLO 行格式校验）不适用。"
+        "分类数据集的类别由文件夹名决定，无需也无法做这项校验。"
+    ),
+    "export_original": (
+        "分类数据集暂不支持导出原始图片包：该导出只打包 images/ 目录，"
+        "分类数据集的图片在 train/<类别>/ 下，导出的压缩包会是空的（只有 data.yaml）。"
+        "按类别文件夹导出原图的能力正在开发中。"
+    ),
+    "merge": (
+        "分类数据集暂不支持合并：合并要求 images/ + labels/ + data.yaml 的 YOLO 结构，"
+        "并按统一类别序号重写每个标注文件；分类数据集的类别就是文件夹名，"
+        "合并会把它们拍平成一套序号类别，原类别信息将永久丢失。该能力正在开发中。"
+    ),
+    "bind": (
+        "分类数据集暂不支持更换归属算法库：换库会按新库标签字典重写类别序号和标注文件，"
+        "分类数据集没有标注文件、类别是文件夹名，换库会把 meta.classes 改成库字典序号而"
+        "与磁盘上的类别文件夹对不上。该能力正在开发中；如需改归属请重新上传并选择目标库。"
+    ),
+    "approve": (
+        "分类数据集没有标注文件，无需「审核通过」：该操作是检测/分割/OBB 数据集标注审核"
+        "通过后进入灌桶/封板的前置标记，分类数据集的类别由文件夹名决定，不参与标注审核。"
+    ),
+}
+
+
+def _dataset_is_classify(dataset_dir, meta: dict | None = None) -> bool:
+    """该数据集是否为分类（classify）数据集。
+
+    meta 已加载时优先用它（省一次磁盘读取）；meta 里没有 task 字段（存量检测数据集）
+    则回退到 dataset_task()：meta.json 优先、根 data.yaml 兜底、缺省 detect。
+    """
+    if meta:
+        t = str(meta.get("task") or "").strip().lower()
+        if t:
+            return t == "classify"
+    return dataset_task(dataset_dir) == "classify"
+
+
+def require_not_classify(dataset_dir, action: str, meta: dict | None = None) -> None:
+    """分类数据集结构闸门：命中 classify 时抛 HTTPException(400, 中文原因)，否则什么都不做。
+
+    统一入口，避免在每个写操作里各写一遍 `if task == "classify"`（漏一处就又是一次事故）。
+    调用点必须在**任何文件系统操作之前**（读 meta 除外），保证 classify 时一个字节都不动。
+    action 取值见 _CLASSIFY_BLOCK_REASONS。
+    """
+    if not _dataset_is_classify(dataset_dir, meta):
+        return
+    detail = _CLASSIFY_BLOCK_REASONS.get(
+        action, "分类数据集暂不支持该操作：该能力正在开发中。"
+    )
+    raise HTTPException(status_code=400, detail=detail)
 
 
 # 桶灌流程互斥：防止并发请求重复灌桶/封板（模块级：多个服务实例共享同一把锁）
@@ -518,6 +618,169 @@ def _validate_archive(archive_path: Path) -> tuple[bool, str]:
         return False, f"tar 完整性校验失败（无法打开：{e}）"
     return True, ""
 
+# ===== 数据结构判定（上传前预校验 与 prepare 阶段 共用同一套规则）=====
+# 为什么必须是同一个纯函数：两处各自实现会出现「上传放过、准备拒绝」（用户建了记录还要
+# 手删）或「上传拒绝、准备其实能过」（把能用的包挡在门外），这类不一致极难排查。
+# 故「从文件清单识别类别文件夹 / 识别散图」只在这里写一次：
+#   - upload_dataset：把 zip 中央目录的 namelist() 喂进来，写入任何持久化产物前先判一次；
+#   - _prepare_classify_dataset：把解压后的 rglob 相对路径喂进来，作为类别/散图的判定。
+# 纯函数：只吃字符串路径，不碰磁盘，毫秒级（大包也只遍历字符串列表）。
+
+# 分类数据集「根下散图」的统一提示语（上传预校验与 prepare 校验必须一字不差）
+CLASSIFY_LOOSE_TIP = (
+    "分类数据集必须按类别文件夹上传：应形如 猫/001.jpg、狗/002.jpg"
+    "（文件夹名即类别名，不含标注文件）"
+)
+
+# 分类数据集在「非 split 模式」下不算类别文件夹的保留目录名（与旧 _prepare_classify_dataset 一致）
+_CLASSIFY_RESERVED_DIRS = {"images", "labels", "previews", "thumbnails", "__pycache__"}
+
+
+def _layout_parts(rel: str):
+    """把一条相对路径拆成部件；返回 None 表示该条目不参与判定。
+
+    兼容 zip 里常见的 `./猫/001.jpg`、Windows 打包的 `train\\猫\\001.jpg`，
+    并过滤隐藏文件 / macOS 打包垃圾（与 unpack 后的 rglob 过滤规则一致）。
+    """
+    if not rel:
+        return None
+    s = rel.replace("\\", "/").strip()
+    if s.endswith("/"):  # 目录条目：只用于判断顶层目录存在，不参与图片统计
+        s = s.rstrip("/")
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if not parts:
+        return None
+    low = [p.lower() for p in parts]
+    if any(p.startswith(".") for p in low) or "__macosx" in low:
+        return None
+    return parts
+
+
+def _is_layout_image(parts: list) -> bool:
+    """是否为计数的图片成员（后缀白名单 + 排除可视化预览图，与 _classify_images_in 一致）"""
+    if not parts:
+        return False
+    name = parts[-1]
+    suffix = os.path.splitext(name)[1].lower()
+    if suffix not in IMG_SUFFIX:
+        return False
+    stem = os.path.splitext(name)[0].lower()
+    return not any(stem.endswith(k) for k in EXCLUDE_KEYWORDS)
+
+
+def analyze_dataset_layout(rel_paths, has_split: Optional[bool] = None) -> dict:
+    """从「文件/目录相对路径清单」判定数据集结构（纯函数，不碰磁盘）。
+
+    类别文件夹的识别规则（与 _prepare_classify_dataset 完全一致，改动请同步两处）：
+      - 有 train/ 或 val/（由路径推断）：类别 = 该划分下的直接子目录名（train/猫/001.jpg → 猫）；
+        划分根下的散图（train/001.jpg）记为 loose_splits
+      - 否则：类别 = 根下「含图片的直接子目录」名，跳过保留目录名（images/labels/...）；
+        根下散图（001.jpg）记为 loose_images
+      - 多包一层根目录（我的数据集/猫/001.jpg）天然被递归识别为 1 个类别（同 prepare 现状），
+        不单独特判
+
+    has_split：传 True/False 可强制指定（prepare 以解压后的真实目录为准，能识别「空 train/
+    目录」这类只有目录没有文件的情况）；不传则按路径清单推断（上传预校验只能看到文件名）。
+
+    返回：
+      {
+        "image_count":  int,    # 计入统计的图片总数（过滤隐藏/__MACOSX/预览图后）
+        "has_split":    bool,   # 顶层是否存在 train/ 或 val/
+        "classes":      [str],  # 识别到的类别文件夹名（去重，train 优先，再按出现顺序）
+        "loose_images": int,    # 非 split：根下散图数；split：划分根下散图数
+        "loose_splits": [str],  # split 模式下哪些划分有散图（如 ["train"]）
+        "is_flat":      bool,   # 有图片但一个类别文件夹都没识别到
+      }
+    """
+    files = []   # [parts]
+    top_dirs = []  # 顶层目录名（含空目录条目，用于 has_split 判定）
+    for rel in rel_paths or ():
+        parts = _layout_parts(rel)
+        if not parts:
+            continue
+        if len(parts) >= 2:
+            top_dirs.append(parts[0].lower())
+        if str(rel).replace("\\", "/").strip().endswith("/"):
+            continue  # 目录条目
+        if not _is_layout_image(parts):
+            continue
+        files.append(parts)
+
+    has_split = (
+        any(d in ("train", "val") for d in top_dirs)
+        if has_split is None else bool(has_split)
+    )
+
+    classes, loose_images, loose_splits = [], 0, []
+    if has_split:
+        # 类别 = train|val 下第一层子目录；划分根下散图 → loose_splits
+        for split in ("train", "val"):
+            for parts in files:
+                if parts[0].lower() != split or len(parts) < 2:
+                    continue
+                if len(parts) == 2:
+                    if split not in loose_splits:
+                        loose_splits.append(split)
+                    loose_images += 1
+                    continue
+                cls = parts[1]
+                if cls not in classes:
+                    classes.append(cls)
+    else:
+        for parts in files:
+            if len(parts) == 1:
+                loose_images += 1
+                continue
+            cls = parts[0]
+            if cls.lower() in _CLASSIFY_RESERVED_DIRS:
+                continue
+            if cls not in classes:
+                classes.append(cls)
+
+    return {
+        "image_count": len(files),
+        "has_split": has_split,
+        "classes": classes,
+        "loose_images": loose_images,
+        "loose_splits": loose_splits,
+        "is_flat": bool(files) and not classes,
+    }
+
+
+def _zip_member_names(archive_path: Path):
+    """只读 zip 中央目录拿成员名（不解压、不读图片，几千张图也是毫秒级）。
+
+    非 zip（tar/tar.gz/tgz）返回 None：tar 无中央目录，取成员名需顺序解压全包，
+    为不拖慢大包上传，这两类沿用 _validate_archive（已有「无有效图片」400）兜底。
+    """
+    try:
+        with zipfile.ZipFile(archive_path) as zf:
+            return zf.namelist()
+    except Exception as e:  # noqa: BLE001 - 读不出来说明包已坏，交给 _validate_archive 报错
+        logger.debug(f"precheck: cannot read zip namelist ({e})")
+        return None
+
+
+def precheck_dataset_structure(archive_path: Path, task: Optional[str]):
+    """上传前结构预校验：返回拒绝原因（中文）；通过返回 None。
+
+    只拦「结构根本不存在」，不拦「数量少」（分类 1 个类别文件夹即放行，方便分批补图）：
+      - 分类（task=classify）：识别不到任何类别文件夹（全是散图）→ 拒绝，原因与 prepare 一致
+      - 检测/分割/OBB/未声明：一张图片都没有 → 拒绝
+    """
+    names = _zip_member_names(archive_path)
+    if names is None:
+        return None  # 非 zip：见 _zip_member_names 说明
+    layout = analyze_dataset_layout(names)
+    if layout["image_count"] == 0:
+        # 检测/分割/OBB/分类都一样：没有任何图片的包无法准备（_validate_archive 只认
+        # jpg/jpeg/png，bmp/webp 图片包可能走到这里，故仍保留一道明确的中文原因）
+        return "压缩包中没有找到图片文件（支持 jpg/jpeg/png/bmp/webp）"
+    if task == "classify":
+        if not layout["classes"]:
+            return CLASSIFY_LOOSE_TIP
+    return None
+
 # ===== 后台删除队列（MLOps 优化：删除接口秒回，磁盘清理不阻塞请求）=====
 # 专用单线程工作线程：删除任务逐个排队执行，
 # 不占 asyncio.to_thread 的公共线程池，也不阻塞事件循环 / API 请求
@@ -659,6 +922,15 @@ class DatasetService:
                 logger.warning(f"upload {dataset_id}: archive validation failed: {reason}")
                 raise HTTPException(400, f"压缩包校验失败：{reason}")
 
+            # 上传前结构预校验：包内结构根本不成立（分类全是散图 / 一张图都没有）时，
+            # 在这里就 400 拒绝 —— 此时 meta.json/PG 影子记录都还没写，配合下方
+            # except 分支的 _purge_upload_artifacts，不会留下目录、压缩包或数据集记录，
+            # 用户不必再去列表里手动删一条失败记录。
+            reject = await asyncio.to_thread(precheck_dataset_structure, archive_path, task)
+            if reject:
+                logger.warning(f"upload {dataset_id}: structure precheck rejected: {reject}")
+                raise HTTPException(400, reject)
+
             # 检查点 3：落 meta / PG 影子库之前，最后一道取消窗口
             if _upload_is_cancelled(upload_id):
                 raise HTTPException(499, "上传已取消")
@@ -684,7 +956,7 @@ class DatasetService:
             }
             # 任务类型（导入界面必选，缺省 detect）：上传即声明，prepare 的 txt→json、
             # 建任务播种、封板、导出全链路据此决定标签行读法/写法（OBB 与分割同形，靠声明区分）
-            if task in ("detect", "segment", "obb"):
+            if task in ("detect", "segment", "obb", "classify"):
                 meta["task"] = task
             meta_path = dataset_dir / "meta.json"
             await asyncio.to_thread(save_json_atomic, meta_path, meta)
@@ -892,6 +1164,9 @@ class DatasetService:
         sources = []
         for ds_id in dataset_ids:
             ds_dir = self.datasets_dir / ds_id
+            # 分类数据集闸门：放在 data.yaml/images 检查之前，避免报出「缺少 data.yaml」
+            # 这类误导原因，也避免下游把类别文件夹拍平成序号类别
+            require_not_classify(ds_dir, "merge")
             yaml_p = ds_dir / "data.yaml"
             if not await asyncio.to_thread(lambda p=yaml_p: p.exists()):
                 raise ValueError(
@@ -1075,7 +1350,7 @@ class DatasetService:
         t0 = time.time()
         dataset_dir = self.datasets_dir / dataset_id
         if not await asyncio.to_thread(lambda: dataset_dir.exists()):
-            raise ValueError(f"Dataset {dataset_id} not found")
+            raise DatasetValidationError(f"数据集不存在：{dataset_id}")
         
         # 读取元数据
         meta_path = dataset_dir / "meta.json"
@@ -1090,7 +1365,8 @@ class DatasetService:
         if not ok:
             logger.warning(f"prepare {dataset_id}: archive validation failed: {reason}")
             await self._rollback_model_binding_on_prepare_failure(meta_path)
-            raise HTTPException(400, f"压缩包校验失败：{reason}")
+            # 业务校验失败（包坏了/太小/格式不支持）→ 统一由路由转 400，同时写回失败态
+            raise DatasetValidationError(f"压缩包校验失败：{reason}")
 
         # 解压数据集（准备语义=从 zip 重新构建，先清空数据子目录旧内容，
         # 避免重复准备时与上一次解压内容叠加，例如 zip 顶层目录残留 + 双份图片）
@@ -1127,13 +1403,13 @@ class DatasetService:
         # 自动识别（平台导出的包一律带 task）。两者都没有 → detect（存量默认）。
         # 写回 meta 后，下方 txt→json / 建任务 / 封板 / 导出全链路按此读法走。
         _declared_task = str(meta.get("task") or "").strip().lower()
-        if _declared_task not in ("detect", "segment", "obb"):
+        if _declared_task not in ("detect", "segment", "obb", "classify"):
             _declared_task = ""
             try:
                 for _yp in version_dir.rglob("data.yaml"):
                     _yc = yaml.safe_load(_yp.read_text(encoding="utf-8")) or {}
                     _yt = str(_yc.get("task") or "").strip().lower()
-                    if _yt in ("detect", "segment", "obb"):
+                    if _yt in ("detect", "segment", "obb", "classify"):
                         _declared_task = _yt
                         break
             except Exception:
@@ -1145,6 +1421,11 @@ class DatasetService:
         # 0) 外部分类格式（COCO / LabelMe / VOC）→ 直接产出 YOLO 扁平格式（数据链路阶段B），
         #    产物 images/（平铺）+ labels/{image_id}.txt + data.yaml，跳过重组与 txt→json
         detected_classes = classes or []
+        # 分类（classify）数据集：走独立整理分支——类别=文件夹名，保留 train/<类别>/ 结构，
+        # 绝不拍平（拍平等于丢掉标签信息），也不做 COCO/LabelMe/VOC 外部格式导入。
+        is_classify = _declared_task == "classify"
+        classify_result = None
+        external_format = None
         model_id_ds = str(meta.get("model_id", "") or "")
         # 归属算法库兜底：老数据只写了 model_id，这里按库根补齐 library_root_id，
         # 使「从训练页发起的训练」也能识别产出应归入哪个库
@@ -1158,37 +1439,48 @@ class DatasetService:
         # 解压内容导入/重组统一兜底：任一步失败 → 解除模型挂载（准备失败不留半成品挂载）
         has_labels = None
         try:
-            import_result = await asyncio.to_thread(
-                import_external_annotations, version_dir, dataset_id, version, model_id_ds
-            )
-            external_format = import_result["format"]
-            if external_format:
-                has_labels = import_result["annotated"] > 0
-                logger.info(
-                    f"prepare {dataset_id}: external format '{external_format}' imported "
-                    f"annotated={import_result['annotated']}/{import_result['images']}"
-                )
-                if import_result["errors"]:
-                    logger.warning(f"prepare {dataset_id}: import errors={len(import_result['errors'])}")
-                # 外部格式已直接产出 YOLO 扁平格式（images/+labels/+data.yaml），
-                # 包内类别即真实类别名 → 作为 detected_classes 与类别真值来源
-                detected_classes = list(import_result["classes"]) or detected_classes
+            if is_classify:
+                # 分类数据集：独立整理函数（类别=文件夹名，同名冲突自动改名，写 task=classify 的 data.yaml）
+                classify_result = await asyncio.to_thread(self._prepare_classify_dataset, version_dir)
+                detected_classes = list(classify_result["classes"])
                 classes_from_package = True
+                has_labels = False  # 分类数据集无框标注，灌桶/封板前不能算"已标注"
+                logger.info(
+                    f"prepare {dataset_id}: classify dataset classes={detected_classes} "
+                    f"images={classify_result['image_count']} renamed={len(classify_result['renamed'])}"
+                )
             else:
-                # 1) 已符合 images/{train,val,test}(+labels) 标准结构 → 保持原样
-                # 2) 其他任意目录（图片与标注同目录 / labels 子目录 / 原始无标注数据集等）
-                #    → 自动重组为 images/{train,val,test} + labels/{train,val,test} 标准结构
-                is_standard = await asyncio.to_thread(self._is_standard_structure, version_dir)
-                if not is_standard:
-                    # 重组前先从解压内容中读取类别（zip 自带的 data.yaml / coco.names），
-                    # 供重组阶段写 data.yaml 使用（重组会清理原目录）
-                    if not detected_classes:
-                        detected_classes = await asyncio.to_thread(self._load_classes_from_files, version_dir) or []
-                        classes_from_package = True
-                    has_labels = await asyncio.to_thread(self._reorganize_dataset, version_dir, split_ratio, detected_classes)
-                    logger.info(f"reorganized dataset {dataset_id}: standard structure, has_labels={has_labels}")
+                import_result = await asyncio.to_thread(
+                    import_external_annotations, version_dir, dataset_id, version, model_id_ds
+                )
+                external_format = import_result["format"]
+                if external_format:
+                    has_labels = import_result["annotated"] > 0
+                    logger.info(
+                        f"prepare {dataset_id}: external format '{external_format}' imported "
+                        f"annotated={import_result['annotated']}/{import_result['images']}"
+                    )
+                    if import_result["errors"]:
+                        logger.warning(f"prepare {dataset_id}: import errors={len(import_result['errors'])}")
+                    # 外部格式已直接产出 YOLO 扁平格式（images/+labels/+data.yaml），
+                    # 包内类别即真实类别名 → 作为 detected_classes 与类别真值来源
+                    detected_classes = list(import_result["classes"]) or detected_classes
+                    classes_from_package = True
                 else:
-                    has_labels = None  # 标准结构：标注情况由下方 label_count 决定
+                    # 1) 已符合 images/{train,val,test}(+labels) 标准结构 → 保持原样
+                    # 2) 其他任意目录（图片与标注同目录 / labels 子目录 / 原始无标注数据集等）
+                    #    → 自动重组为 images/{train,val,test} + labels/{train,val,test} 标准结构
+                    is_standard = await asyncio.to_thread(self._is_standard_structure, version_dir)
+                    if not is_standard:
+                        # 重组前先从解压内容中读取类别（zip 自带的 data.yaml / coco.names），
+                        # 供重组阶段写 data.yaml 使用（重组会清理原目录）
+                        if not detected_classes:
+                            detected_classes = await asyncio.to_thread(self._load_classes_from_files, version_dir) or []
+                            classes_from_package = True
+                        has_labels = await asyncio.to_thread(self._reorganize_dataset, version_dir, split_ratio, detected_classes)
+                        logger.info(f"reorganized dataset {dataset_id}: standard structure, has_labels={has_labels}")
+                    else:
+                        has_labels = None  # 标准结构：标注情况由下方 label_count 决定
         except Exception:
             await self._rollback_model_binding_on_prepare_failure(meta_path)
             raise
@@ -1198,10 +1490,18 @@ class DatasetService:
         # 检查目录结构（在线程中执行）
         images_dir = await asyncio.to_thread(self._find_images_dir, version_dir)
         labels_dir = await asyncio.to_thread(self._find_labels_dir, version_dir)
-        
-        if not images_dir:
+
+        if is_classify:
+            # 分类结构没有 images/ 目录（<root>/train/<类别>/），不能按 YOLO 结构报错：
+            # 以 train/ 作为统计根，图片数来自整理函数（单遍扫描结果）
+            images_dir = version_dir / "train"
+            labels_dir = None
+        elif not images_dir:
             await self._rollback_model_binding_on_prepare_failure(meta_path)
-            raise ValueError("No images directory found in dataset")
+            raise DatasetValidationError(
+                "未找到 images 目录：请按 YOLO 标准结构上传（images/{train,val,test} + labels/），"
+                "或直接把图片与 txt 标注一起打包"
+            )
         
         # 统计图片和标签（在线程中执行；单遍遍历，避免三次 rglob 全盘扫描）
         def count_files():
@@ -1217,7 +1517,11 @@ class DatasetService:
                     image_count += 1
             return image_count, label_count
         
-        image_count, label_count = await asyncio.to_thread(count_files)
+        if is_classify and classify_result:
+            # 分类分支：图片数直接取整理函数的单遍统计结果（再扫一遍 train/ 无意义），无框标注
+            image_count, label_count = int(classify_result["image_count"]), 0
+        else:
+            image_count, label_count = await asyncio.to_thread(count_files)
         
         # 检测类别：优先从解压后的 data.yaml 中读取，否则从标签文件检测
         if not detected_classes:
@@ -1281,7 +1585,9 @@ class DatasetService:
         # 按类名匹配已有模型（先分配后过滤：后续 class_map 只保留本模型标签空间）；
         # 匹配不到 → 保持未归属进入「未归属数据集」列表（兜底，可在模型详情页手动绑定）
         auto_match = None
-        if not model_id_ds and classes_from_package and detected_classes:
+        # 分类数据集不参与自动匹配：类名来自文件夹，若恰好撞上某检测模型的标签就会
+        # 被自动挂载并改写该模型的标签字典（越界到模型侧），本阶段明确不做。
+        if not is_classify and not model_id_ds and classes_from_package and detected_classes:
             matched_id = self._auto_match_model(detected_classes)
             if matched_id:
                 try:
@@ -1399,7 +1705,9 @@ class DatasetService:
 
         # 标签字典自动生成：prepare 解析出真实类名后，归属模型的标签字典若为空
         # （动态建模型的空字典），自动用包内类名初始化；有人工维护的字典不覆盖
-        if model_id_ds and detected_classes:
+        # 分类数据集跳过：类别是文件夹名，不是"这个模型的检测标签空间"，
+        # 写进库字典会改到模型侧数据（本阶段不碰模型）。
+        if model_id_ds and detected_classes and not is_classify:
             try:
                 from src.services.model_service import ModelService
                 wrote = await asyncio.to_thread(
@@ -1419,18 +1727,22 @@ class DatasetService:
         # B-64 类别契约：用「包内原始类名」对库标签字典出一份对齐报告并落盘。
         # needs_confirm 时绝不静默跳过：meta.classes 保留原类名（不再被展示层覆盖成库名），
         # 封板会在 label_guard 处明确拒绝，前端在数据集详情里提供确认入口。
-        try:
-            alignment = class_alignment(
-                raw_src_classes, model_id=model_id_ds,
-                canonical_names=model_labels or None,
-            )
-        except Exception:
-            logger.exception(f"prepare {dataset_id}: class alignment report failed")
-            alignment = {"status": "no_model", "source_classes": raw_src_classes,
-                         "canonical_names": [], "pairs": [], "class_map": {},
-                         "unresolved": [], "summary": "类别对齐报告生成失败，请检查标签字典。"}
-        if alignment.get("status") == "needs_confirm":
-            logger.warning(f"prepare {dataset_id}: {alignment.get('summary')}")
+        # 分类数据集不出对齐报告：类号映射是检测/分割/OBB 的概念，分类的类别真值就是
+        # 文件夹名。硬算出来多半是 needs_confirm，详情页会显示一张误导性的逐类映射卡片。
+        alignment = None
+        if not is_classify:
+            try:
+                alignment = class_alignment(
+                    raw_src_classes, model_id=model_id_ds,
+                    canonical_names=model_labels or None,
+                )
+            except Exception:
+                logger.exception(f"prepare {dataset_id}: class alignment report failed")
+                alignment = {"status": "no_model", "source_classes": raw_src_classes,
+                             "canonical_names": [], "pairs": [], "class_map": {},
+                             "unresolved": [], "summary": "类别对齐报告生成失败，请检查标签字典。"}
+            if alignment.get("status") == "needs_confirm":
+                logger.warning(f"prepare {dataset_id}: {alignment.get('summary')}")
 
         # 更新元数据（prepare 完成 → 进入标注阶段：边采边标）
         meta.update({
@@ -1443,18 +1755,27 @@ class DatasetService:
             "split_ratio": split_ratio,  # 封板划分时复用（封板请求未指定时）
             "classes": detected_classes,
             "class_filter": class_filter,  # 按模型剔除的冗余类记录（None=未过滤）
-            "class_alignment": alignment,  # B-64 类别契约报告（aligned / needs_confirm / no_model）
-            "class_map": alignment.get("class_map") if alignment.get("status") == "aligned" else None,
+            "class_alignment": alignment,  # B-64 类别契约报告（aligned / needs_confirm / no_model；分类为 None）
+            "class_map": (alignment or {}).get("class_map") if (alignment or {}).get("status") == "aligned" else None,
             "label_validation": label_validation,
             "txt_to_json": txt_to_json,
             "model_auto_match": auto_match,  # 多模型上传自动匹配记录（None=未匹配）
+            # 重试成功后清掉上一次的失败态（status=failed / prepare_error 只代表「上一次」）
+            "prepare_error": None,
+            "prepare_failed_at": None,
             "prepared_at": datetime.now().isoformat()
         })
+        if is_classify and classify_result:
+            # 分类数据集专属统计（前端列表/详情展示「猫 12 / 狗 8」）
+            meta["class_counts"] = dict(classify_result["class_counts"])
+            meta["class_renamed"] = list(classify_result["renamed"])
+            meta["class_splits"] = list(classify_result["splits"])
 
         # 雪球闭环（1.8）：图片数达到阈值自动创建标注任务，标注页可直接进入，无需手动建任务
         # 去重：若该数据集（同版本）已存在标注任务则复用，不重复创建
+        # 分类数据集不自动建标注任务（暂不支持标注，建了也进不去）
         auto_task = None
-        if settings.AUTO_TASK_MIN_IMAGES > 0 and image_count >= settings.AUTO_TASK_MIN_IMAGES:
+        if (not is_classify) and settings.AUTO_TASK_MIN_IMAGES > 0 and image_count >= settings.AUTO_TASK_MIN_IMAGES:
             try:
                 from src.services.annotation_service import AnnotationService
                 ann_svc = AnnotationService()
@@ -1488,6 +1809,299 @@ class DatasetService:
             "annotation_task_id": (auto_task or {}).get("task_id")
         }
     
+    async def mark_prepare_failed(self, dataset_id: str, reason: str) -> None:
+        """把「准备失败」写回 meta，并清掉本次失败留下的半成品目录。
+
+        由路由层在捕获 DatasetValidationError 后调用（400 返回之前）：
+        - meta：status=failed / prepare_error=<中文原因> / prepare_failed_at=<本地 ISO 时间>，
+          其余字段原样保留（含 classes / task / model_id，重试时还要用）。
+        - 注意：不动 stage —— stage=failed 在训练状态机里表示「训练失败、可参与下一轮」，
+          写它会把这个数据集误当成可送训的对象。
+        - 清理：只删 .staging 与空的 train/val/images/labels（本次整理的中转产物），
+          包内解压出来的原始文件保留（原始压缩包还在 uploads，重试会重新解压覆盖）。
+
+        本方法自身失败绝不向上抛：否则会把该返回的 400 变成 500。
+        """
+        def _sync():
+            dataset_dir = self.datasets_dir / dataset_id
+            meta_path = dataset_dir / "meta.json"
+            if not meta_path.exists():
+                return
+            meta = load_json(meta_path)
+            meta["status"] = "failed"
+            meta["prepare_error"] = str(reason)
+            meta["prepare_failed_at"] = datetime.now().isoformat()
+            save_json_atomic(meta_path, meta)
+            # 半成品目录（本次失败的中转产物）—— 与 prepare 内部清理同一套写法
+            staging = dataset_dir / ".staging"
+            if staging.is_dir():
+                shutil.rmtree(staging, ignore_errors=True)
+            for name in ("train", "val", "images", "labels"):
+                d = dataset_dir / name
+                if not d.is_dir():
+                    continue
+                try:
+                    next(d.iterdir())  # 非空 = 用户包内容或已整理数据，保留
+                except StopIteration:
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
+
+        try:
+            await asyncio.to_thread(_sync)
+            logger.warning(f"prepare {dataset_id}: business validation failed -> status=failed: {reason}")
+        except Exception:
+            logger.exception(f"prepare {dataset_id}: 写回失败态（status=failed）时出错，已忽略以免覆盖原始 400")
+
+        try:
+            from src.db import shadow
+            await shadow.sync_dataset(dataset_id)
+        except Exception:
+            logger.exception(f"prepare {dataset_id}: 失败态同步影子库出错（不影响 400 返回）")
+
+    @staticmethod
+    def _iter_classify_subdirs(parent: Path):
+        """列出分类数据集里的"类别候选目录"：非隐藏、非 __MACOSX 的直接子目录。
+
+        不用 sorted：保持目录列举顺序（zip 解压后的写入顺序），这样同名列冲突时
+        "先到先得"的判定与用户在压缩包里的直觉一致（谁先出现谁保原名）。
+        """
+        out = []
+        try:
+            with os.scandir(parent) as it:
+                for e in it:
+                    try:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    if e.name.startswith(".") or e.name.lower() == "__macosx":
+                        continue
+                    out.append(Path(e.path))
+        except OSError:
+            return []
+        return out
+
+    @staticmethod
+    def _classify_images_in(d: Path, root_dir: Path) -> list:
+        """递归收集某目录下的图片（跳过隐藏文件 / __MACOSX / 预览图）。"""
+        out = []
+        for p in d.rglob("*"):
+            try:
+                if not p.is_file():
+                    continue
+            except OSError:
+                continue
+            parts = [x.lower() for x in p.relative_to(root_dir).parts]
+            if any(x.startswith(".") for x in parts) or "__macosx" in parts:
+                continue
+            if p.suffix.lower() not in IMG_SUFFIX:
+                continue
+            if any(p.stem.lower().endswith(k) for k in EXCLUDE_KEYWORDS):
+                continue
+            out.append(p)
+        return sorted(out)
+
+    def _prepare_classify_dataset(self, root_dir: Path) -> dict:
+        """整理分类（classify）数据集：类别 = 文件夹名，保留 train/<类别>/ 结构。
+
+        与 _reorganize_dataset（检测/分割/OBB 用）刻意分开，不共用、不改动：
+        拍平会把"这张图是什么类"这个唯一标签丢掉，分类数据集必须保留类别目录。
+
+        识别规则：
+        - 包内有 train/（或 val/）：类别 = train/（val/）下的直接子目录名
+        - 否则：类别 = 根目录下"含图片的直接子目录"名
+        - 根目录/划分目录下散落的图片 → 报错（分类数据集必须按类别文件夹上传）
+
+        输出：<root>/train/<类别>/xxx.jpg；包内自带 val/ 则保留 <root>/val/<类别>/
+        改名：只处理同名冲突（平台 image_id = 文件名主干，重名会让两张图互相覆盖）：
+              类别名字典序靠后者保原名，其余改为 {类别名}_{原文件名}，仍冲突追加 _2、_3…
+        清理：删掉旧目录与 .staging，但不动 meta.json（也不动刚生成的 train//val/）
+
+        返回 {"classes", "class_counts", "image_count", "renamed", "splits"}
+        """
+        loose_tip = CLASSIFY_LOOSE_TIP
+
+        # 1) 结构判定交给共享纯函数 analyze_dataset_layout（upload_dataset 的上传前预校验
+        #    调的是同一个函数）：「散图 / 一张图都没有」这两种拒绝理由只维护一份，
+        #    否则会出现「上传放过、准备拒绝」（用户建了记录还得手删）。
+        has_split = (root_dir / "train").is_dir() or (root_dir / "val").is_dir()
+        rel_paths = []
+        for p in root_dir.rglob("*"):
+            try:
+                if p.is_file():
+                    rel_paths.append(p.relative_to(root_dir).as_posix())
+            except OSError:
+                continue
+        layout = analyze_dataset_layout(rel_paths, has_split=has_split)
+        if layout["loose_splits"]:
+            split = layout["loose_splits"][0]
+            raise DatasetValidationError(
+                f"分类数据集必须按类别文件夹上传：{split}/ 下应直接是类别文件夹"
+                f"（如 {split}/猫/001.jpg），不能把图片散放在 {split}/ 根上"
+            )
+        if layout["loose_images"]:
+            raise DatasetValidationError(loose_tip)
+        if layout["image_count"] == 0:
+            raise DatasetValidationError(
+                "压缩包内未找到图片（jpg/png/jpeg），请检查上传内容（分类数据集需按类别文件夹上传）"
+            )
+
+        # 2) 识别类别目录来源（散图已在上一步按共享规则拦掉，这里只收集真实路径，
+        #    保持原有的目录列举顺序，避免类别顺序 / 改名结果发生无谓变化）
+        sources = []  # [(split, 类别名, [图片路径])]
+        if has_split:
+            if not (root_dir / "train").is_dir():
+                raise DatasetValidationError("分类数据集缺少 train/ 目录：请按 train/<类别名>/xxx.jpg 上传")
+            for split in ("train", "val"):
+                sd = root_dir / split
+                if not sd.is_dir():
+                    continue
+                for sub in self._iter_classify_subdirs(sd):
+                    files = self._classify_images_in(sub, root_dir)
+                    if files:
+                        sources.append((split, sub.name, files))
+        else:
+            for sub in self._iter_classify_subdirs(root_dir):
+                if sub.name.lower() in ("images", "labels", "previews", "thumbnails", "__pycache__"):
+                    continue
+                files = self._classify_images_in(sub, root_dir)
+                if files:
+                    sources.append(("train", sub.name, files))
+
+        if not sources:
+            raise DatasetValidationError(
+                "压缩包内未找到图片（jpg/png/jpeg），请检查上传内容（分类数据集需按类别文件夹上传）"
+            )
+
+        classes = []
+        for _split, cls, _files in sources:
+            if cls not in classes:
+                classes.append(cls)
+
+        # 2) 同名冲突决策（先定名，再搬文件）
+        # 平台 image_id = 文件名主干，同名会让两张图互相覆盖，所以文件名必须在数据集内唯一。
+        # 同一文件名出现在多个类别 / 多个划分时，保留哪一份是任意的：这里取"类别名字典序靠后者
+        # 保原名"（并列时 train 优先），好处是结果完全确定、不随文件系统列举顺序漂移；
+        # 其余改为 "{类别名}_{原文件名}"，仍冲突再追加 _2、_3。
+        owners = {}  # 小写文件名 -> [(split, 类别名)]
+        for _split, _cls, _files in sources:
+            for _f in _files:
+                owners.setdefault(_f.name.lower(), []).append((_split, _cls))
+        keep_owner = {}
+        for _name, _pairs in owners.items():
+            if len(_pairs) > 1:
+                keep_owner[_name] = max(_pairs, key=lambda p: (p[1], p[0] == "train"))
+
+        # 3) 移到暂存目录（move = 同盘 rename，瞬时且不占双份空间）
+        staging = root_dir / ".staging"
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+
+        used_names = set()
+        renamed = []
+        class_counts = {}
+        image_count = 0
+
+        for split, cls, files in sources:
+            dst_dir = staging / split / cls
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            class_counts[cls] = class_counts.get(cls, 0) + len(files)
+            for src in files:
+                stem, suf = src.stem, src.suffix
+                # 非"保名"方先加类别前缀，再用 _2/_3 兜底去重
+                _keep = keep_owner.get(src.name.lower())
+                base = src.name
+                if _keep is not None and _keep != (split, cls):
+                    base = f"{cls}_{stem}{suf}"
+                candidate = base
+                n = 1
+                while candidate.lower() in used_names:
+                    candidate = f"{Path(base).stem}_{n}{Path(base).suffix}"
+                    n += 1
+                used_names.add(candidate.lower())
+                dst = dst_dir / candidate
+                if dst.exists():  # 兜底：同名同目标（极端情况）也不覆盖，直接跳过重复文件
+                    continue
+                shutil.move(str(src), str(dst))
+                image_count += 1
+                if candidate != src.name:
+                    old_rel = f"{split}/{cls}/{src.name}"
+                    new_rel = f"{split}/{cls}/{candidate}"
+                    renamed.append([old_rel, new_rel])
+                    logger.info(f"classify prepare: rename {old_rel} -> {new_rel}")
+
+        # 3) 清空旧目录（保留 meta.json 与暂存目录），再把整理结果移回根目录
+        for child in list(root_dir.iterdir()):
+            if child.name in ("meta.json", ".staging"):
+                continue
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+        for child in list(staging.iterdir()):
+            shutil.move(str(child), str(root_dir / child.name))
+        try:
+            staging.rmdir()
+        except OSError:
+            pass
+
+        # 4) data.yaml（根目录）：分类不需要 labels，无 val 目录时写 null，不假装有验证集；
+        #    真实划分留到封板阶段按 split_ratio 切
+        splits = [s for s in ("train", "val") if (root_dir / s).is_dir()]
+        _save_yaml(root_dir / "data.yaml", {
+            "path": ".",
+            "train": "train",
+            "val": "val" if "val" in splits else None,
+            "nc": len(classes),
+            "names": list(classes),
+            "task": "classify",
+        })
+
+        if renamed:
+            logger.warning(
+                f"classify prepare: {len(renamed)} 个同名图片已改名（数据集内文件名必须唯一），"
+                f"示例 {renamed[:3]}"
+            )
+        logger.info(
+            f"classify prepare done: classes={classes} splits={splits} "
+            f"images={image_count} counts={class_counts}"
+        )
+        return {
+            "classes": classes,
+            "class_counts": class_counts,
+            "image_count": image_count,
+            "renamed": renamed,
+            "splits": splits,
+        }
+
+    def _classify_class_counts(self, dataset_dir: Path) -> dict:
+        """按目录实时统计分类数据集的类别分布（meta 里没有 class_counts 时的兜底）。
+
+        只数文件、不读图片内容：scandir 计数在数千文件下仍是毫秒级。
+        """
+        counts = {}
+        for split in ("train", "val"):
+            sd = dataset_dir / split
+            if not sd.is_dir():
+                continue
+            for sub in self._iter_classify_subdirs(sd):
+                n = 0
+                for p in self._classify_images_in(sub, dataset_dir):
+                    n += 1
+                if n:
+                    name = sub.name
+                    # train/val 同名类别合并计数
+                    counts[name] = counts.get(name, 0) + n
+        return counts
+
     def _is_standard_structure(self, root_dir: Path) -> bool:
         """判断数据集是否已是标准结构（images/{train,val,test} 至少一个划分非空）
 
@@ -1582,7 +2196,7 @@ class DatasetService:
 
         # 空压缩包或无图片：直接报错，避免后续 staging 流程崩溃
         if not images:
-            raise ValueError("压缩包内未找到图片（jpg/png/jpeg），请检查上传内容")
+            raise DatasetValidationError("压缩包内未找到图片（jpg/png/jpeg），请检查上传内容")
 
         img_by_stem = {}
         for im in images:
@@ -2897,6 +3511,8 @@ class DatasetService:
         if not await asyncio.to_thread(lambda: mp.exists()):
             return {"healed": False, "reason": "dataset_not_found"}
         meta = await asyncio.to_thread(load_json, mp)
+        # 分类数据集闸门：自愈通道会重新生成 train/val/test 划分与 YOLO txt，classify 不能走
+        require_not_classify(ds_dir, "seal_backfill", meta)
         if meta.get("stage") != STAGE_SEALED:
             return {"healed": False, "reason": "not_sealed"}
 
@@ -3301,6 +3917,9 @@ class DatasetService:
             if not meta_path.exists():
                 raise ValueError(f"数据集不存在: {dataset_id}")
             meta = load_json(meta_path)
+            # 分类数据集闸门：泄漏检查（会读全库图片算 md5）、划分产物、删 train/val
+            # 目录、改 data.yaml 之前就拦下，classify 目录一个字节都不动。
+            require_not_classify(ds_dir, "set_as_test_set", meta)
             library_root_id = meta.get("library_root_id") or meta.get("model_id")
             if not library_root_id:
                 raise ValueError("数据集未归属任何算法库，无法设为测试集")
@@ -3347,6 +3966,8 @@ class DatasetService:
             ds_dir = self.datasets_dir / dataset_id
             meta_path = ds_dir / "meta.json"
             meta = load_json(meta_path)
+            # 分类数据集闸门：重封板同样要重建 images/test + labels/test
+            require_not_classify(ds_dir, "reseal_test_set", meta)
             if meta.get("role") != "test":
                 raise ValueError("该数据集不是测试集，无法重新封板")
             library_root_id = meta.get("library_root_id") or meta.get("model_id")
@@ -3482,9 +4103,15 @@ class DatasetService:
                             if meta.get("role") == "test":
                                 continue
                             # 占位类别名回填为真实名（修复历史遗留的 class_N 占位）
-                            real_classes = self._resolve_real_classes(dataset_dir, meta)
-                            if real_classes != meta.get("classes"):
-                                meta["classes"] = real_classes
+                            # 分类数据集跳过：类别真值就是文件夹名（meta.classes），
+                            # 库字典合并会往尾部追加检测标签，把类别列表显示错
+                            _is_classify_row = (
+                                str(meta.get("task") or "").strip().lower() == "classify"
+                            )
+                            if not _is_classify_row:
+                                real_classes = self._resolve_real_classes(dataset_dir, meta)
+                                if real_classes != meta.get("classes"):
+                                    meta["classes"] = real_classes
                             # 状态机字段回填（兼容旧数据）
                             _ensure_stage_fields(meta)
                             # 标记是否为标注导出的数据集（是否有可用的训练标签）
@@ -3500,7 +4127,7 @@ class DatasetService:
                             )
                             # 任务类型统一暴露（存量 meta 无 task 时按 data.yaml 兜底，缺省 detect）：
                             # 标注页工具条显隐、训练页提示都按这个字段走
-                            if str(meta.get("task") or "").strip().lower() not in ("detect", "segment", "obb"):
+                            if str(meta.get("task") or "").strip().lower() not in ("detect", "segment", "obb", "classify"):
                                 meta["task"] = dataset_task(dataset_dir)
                             datasets.append(meta)
                         except Exception:
@@ -3550,7 +4177,7 @@ class DatasetService:
                                 "standard_yolo": True,
                                 "split_counts": stats,
                                 "task": str(cfg.get("task") or "detect").strip().lower()
-                                        if str(cfg.get("task") or "").strip().lower() in ("detect", "segment", "obb") else "detect",
+                                        if str(cfg.get("task") or "").strip().lower() in ("detect", "segment", "obb", "classify") else "detect",
                             }
                             datasets.append(meta)
             return datasets
@@ -3632,9 +4259,15 @@ class DatasetService:
         if not await asyncio.to_thread(lambda: meta_path.exists()):
             raise ValueError(f"Dataset {dataset_id} not found")
 
+        # 分类数据集闸门：换库要按新库字典重排类别序号并重写标注文件，分类数据集没有标注
+        # 文件、类别是文件夹名 —— 换库会把 meta.classes 写成库字典序号，与磁盘类别文件夹对不上，
+        # 还会写「待确认」脏状态。故在任何写 meta / 写文件之前拒绝。
+        _meta_bind = await asyncio.to_thread(load_json, meta_path)
+        require_not_classify(dataset_dir, "bind", _meta_bind)
+
         # 换库校验：目标库与当前归属不同才比对（解绑、原地重绑不打扰）
         if model_id:
-            meta_now = await asyncio.to_thread(load_json, meta_path)
+            meta_now = _meta_bind
             if (meta_now.get("model_id") or "") != model_id:
                 report = await asyncio.to_thread(
                     self._bind_conflict_sync, dataset_dir, meta_now, model_id
@@ -3783,18 +4416,35 @@ class DatasetService:
         _ensure_stage_fields(meta)
         
         # 占位类别名回填为真实名（与 list_datasets 保持一致）
-        real_classes = self._resolve_real_classes(dataset_dir, meta)
-        if real_classes != meta.get("classes"):
-            meta["classes"] = real_classes
+        # 分类数据集的类别真值 = 文件夹名，不做库字典合并（否则会追加检测标签）
+        ds_task = str(meta.get("task") or "").strip().lower()
+        if ds_task != "classify":
+            real_classes = self._resolve_real_classes(dataset_dir, meta)
+            if real_classes != meta.get("classes"):
+                meta["classes"] = real_classes
 
         # 任务类型统一暴露（与 list_datasets 同款兜底）：标注页工具条显隐按此字段
-        if str(meta.get("task") or "").strip().lower() not in ("detect", "segment", "obb"):
+        if str(meta.get("task") or "").strip().lower() not in ("detect", "segment", "obb", "classify"):
             meta["task"] = dataset_task(dataset_dir)
 
+        # 分类数据集：带上类别分布（meta 里有就直接用；老数据没有则按目录实时统计）
+        if str(meta.get("task") or "").strip().lower() == "classify":
+            if not meta.get("class_counts"):
+                meta["class_counts"] = await asyncio.to_thread(
+                    self._classify_class_counts, dataset_dir
+                )
+
         # 添加图片列表（在线程中执行）
+        _classify_preview = str(meta.get("task") or "").strip().lower() == "classify"
+
         def _get_images():
             # 数据集一律为 datasets/{dataset_id}（无 version 子目录）
-            images_dir = self._find_images_dir(dataset_dir)
+            if _classify_preview:
+                # 分类结构没有 images/：直接从 train/<类别>/ 取预览（_find_images_dir 会走
+                # "根目录散图"兜底逻辑并新建 images/，对分类结构是错误副作用，故跳过）
+                images_dir = dataset_dir / "train" if (dataset_dir / "train").is_dir() else None
+            else:
+                images_dir = self._find_images_dir(dataset_dir)
             
             images = []
             if images_dir:
@@ -3882,6 +4532,11 @@ class DatasetService:
 
         meta = await asyncio.to_thread(load_json, meta_path)
         _ensure_stage_fields(meta)
+
+        # 分类数据集闸门：必须在「幂等返回 / 补产物 / 划分 / 变更名(名=id)」之前拦下。
+        # 历史事故：classify 数据集点强制封板 → 产物生成被 force 吞掉 → 只打了 sealed 标
+        # 并整体改名，备份指针仍指旧名，回退通道断了。
+        require_not_classify(dataset_dir, "seal", meta)
 
         if meta["stage"] == STAGE_SEALED:
             # B-21：产物齐全但历史标记残留（曾因字典冲突/force 终止过封板，
@@ -4263,6 +4918,10 @@ class DatasetService:
         if not await asyncio.to_thread(lambda: meta_path.exists()):
             raise ValueError(f"Dataset {dataset_id} not found")
 
+        # 分类数据集闸门：没有 labels/*.txt 可校验，且这里会把 label_validation 写回 meta
+        # 造成「校验不适用」被当成结论，故直接拒绝（读 meta 不改文件）
+        require_not_classify(dataset_dir, "validate")  # 只读判断（meta/data.yaml），不写盘
+
         def _run():
             meta = load_json(meta_path)
             # 数据集一律为 datasets/{dataset_id}（无 version 子目录）
@@ -4498,6 +5157,20 @@ class DatasetService:
             temp_zip.close()
             
             with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+                # 分类数据集：没有 images//labels/，按"类别文件夹"原样打包（train/<类别>/…），
+                # 否则下方通用分支会导出一个只有 data.yaml 的空包（导出按钮点了像坏了）
+                if dataset_task(dataset_dir) == "classify":
+                    for _split in ("train", "val"):
+                        _sd = dataset_dir / _split
+                        if not _sd.is_dir():
+                            continue
+                        for _f in sorted(_sd.rglob("*")):
+                            if _f.is_file():
+                                zipf.write(_f, f"{_split}/{_f.relative_to(_sd).as_posix()}")
+                    _y = dataset_dir / "data.yaml"
+                    if _y.exists():
+                        zipf.write(_y, "data.yaml")
+                    return temp_zip_path
                 images_dir = self._find_images_dir(dataset_dir)
                 labels_dir = self._find_labels_dir(dataset_dir)
 
@@ -4871,6 +5544,13 @@ class DatasetService:
                     continue
                 if meta.get("role") == "test":  # B-44：测试集不参与灌桶
                     continue
+                # 分类数据集不灌桶：灌桶只累加计数，真正取图在封板时按 annotations/*.json
+                # 抽取（_pick_images_for_seal），classify 没有标注文件 → 灌进去只会把
+                # bucket_pending/archived 写脏、占掉桶容量却永远封不出成品。
+                # 这里静默跳过而不是 400：advance_buckets 是扫全部数据集的批量接口，
+                # 为一个分类数据集整体报错会连带同库其他检测数据集灌不了桶。
+                if str(meta.get("task") or "").strip().lower() == "classify":
+                    continue
                 model_id = str(meta.get("model_id") or "")
                 if not model_id:
                     continue
@@ -5031,6 +5711,9 @@ class DatasetService:
                 raise ValueError(f"数据集 {dataset_id} 不存在")
             meta = load_json(meta_path)
             _ensure_stage_fields(meta)
+            # 分类数据集闸门：没有标注文件可审核，这里会把 review_approved 写成已通过，
+            # 让 classify 数据集看起来「标注审核完成」，误导后续灌桶/封板判断。
+            require_not_classify(ds_dir, "approve", meta)
             if meta.get("bucket_archived"):
                 raise ValueError("该数据集已灌桶归档，无需审核确认；如需修改请使用「撤回」")
             if meta.get("review_approved"):
@@ -5168,6 +5851,11 @@ class DatasetService:
                 continue
             meta = await asyncio.to_thread(load_json, meta_path)
             _ensure_stage_fields(meta)
+            # 分类数据集不参与自动封板：自动封板走 seal_dataset(force=True)，会被同一道
+            # 分类闸门拒绝（用户看不到提示），只会每轮轮询刷一条失败日志，故这里直接跳过。
+            # 手动封板仍由 seal_dataset 的闸门返回 400 中文原因。
+            if str(meta.get("task") or "").strip().lower() == "classify":
+                continue
             if meta.get("role") == "test":  # B-44：测试集不走时间窗自动封板
                 continue
             if meta.get("stage") == STAGE_SEALED or meta.get("sealed_at"):
@@ -5195,7 +5883,11 @@ class DatasetService:
         dataset_dir = self.datasets_dir / dataset_id
         if not await asyncio.to_thread(lambda: dataset_dir.exists()):
             return None
-        
+
+        # 分类数据集闸门：只打包 images/ 目录，分类图片在 train/<类别>/ 下 → 导出包会是空的。
+        # 拦在 zip 生成之前（只读判断，不动任何文件）。
+        await asyncio.to_thread(require_not_classify, dataset_dir, "export_original")
+
         # 创建临时ZIP文件
         def _create_zip():
             temp_zip = tempfile.NamedTemporaryFile(delete=False, suffix='.zip')
