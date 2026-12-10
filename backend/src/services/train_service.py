@@ -936,12 +936,20 @@ class TrainService:
                 continue
             if meta.get("stage") not in TRAINABLE_STAGES:
                 continue
+            # 批次3 修复⑤（雪球 task 过滤）：分类集不入检测聚合训练——聚合会把目录
+            # 拍平成 images/+labels/ 检测结构，分类图会被当全背景样本误伤。
+            # 检测/分割/OBB failed 集照常入选（行为不变）。
+            if str(meta.get("task") or "").strip().lower() == "classify":
+                continue
             ver = meta.get("version", "v1")
             yaml_p = self._resolve_dataset_yaml(d.name, ver)
             if not yaml_p.exists():
                 continue
             try:
                 cfg = self._load_yaml(yaml_p)
+                # yaml 侧兜底：老 meta 无 task 字段时按 data.yaml 的 task 判定
+                if str(cfg.get("task") or "").strip().lower() == "classify":
+                    continue
                 b = infer_business(cfg.get("names", []))
             except Exception:
                 b = None
@@ -1256,6 +1264,16 @@ class TrainService:
         primary_id = specs[0][0]
         primary_yaml = specs[0][2]
 
+        # 批次3 修复①：分类任务识别（读主数据集 yaml 的 task 字段；classify prepare/封板
+        # 会写 task: classify）。classify 走目录数据链，检测/分割/OBB 完全不受影响。
+        primary_task = "detect"
+        try:
+            _pt_cfg = await asyncio.to_thread(self._load_yaml, primary_yaml)
+            primary_task = str(_pt_cfg.get("task") or "detect").strip().lower()
+        except Exception:
+            primary_task = "detect"
+        is_classify = primary_task == "classify"
+
         # 业务/算法类型：未指定时根据主数据集类别名（data.yaml names）自动推断
         if not business:
             try:
@@ -1394,7 +1412,16 @@ class TrainService:
         label_filter = None
         aggregation = None
 
-        if len(specs) == 1:
+        if is_classify:
+            # 批次3 修复①：分类数据链（check_cls_dataset 只收数据集目录，不收 yaml）。
+            # 标签过滤/多集聚合/回忆集/样本池混入均为检测语义（labels txt + images/），
+            # 分类一律跳过，直接用原数据集目录（train/<类>/val/<类>/ 即标准 ImageFolder）。
+            if len(specs) > 1:
+                raise ValueError(
+                    "分类数据集暂不支持多数据集聚合训练（聚合为检测语义），请单个分类数据集训练。"
+                )
+            actual_data_yaml = primary_yaml
+        elif len(specs) == 1:
             # 单数据集：阶段0.3 微调时按基础模型标签字典过滤
             if base_model_id:
                 try:
@@ -1421,14 +1448,17 @@ class TrainService:
         # 阶段1.5/1.6：训练前混入增强样本（回忆集防遗忘 + 困难样本库 + 空白负样本库）
         # 只混入 train 划分，不改 val/test，保证守门员对比口径与前代一致
         sample_pool_info = None
-        try:
-            actual_data_yaml, sample_pool_info = await asyncio.to_thread(
-                self._merge_training_extras, job_id, actual_data_yaml, base_model_id,
-                business, seen_ids, recall_enabled,
-                hard_sample_ratio, background_sample_ratio
-            )
-        except Exception as e:
-            print(f"[create_job] 样本池/回忆集混入执行异常（忽略，按原数据训练）: {e}")
+        if not is_classify:
+            # 批次3：样本池/回忆集混入是检测语义（往 train 混 images/+labels/ 并生成新 yaml），
+            # 分类跳过（分类目录里没有 labels，混入会污染 ImageFolder 结构）；检测路径原样。
+            try:
+                actual_data_yaml, sample_pool_info = await asyncio.to_thread(
+                    self._merge_training_extras, job_id, actual_data_yaml, base_model_id,
+                    business, seen_ids, recall_enabled,
+                    hard_sample_ratio, background_sample_ratio
+                )
+            except Exception as e:
+                print(f"[create_job] 样本池/回忆集混入执行异常（忽略，按原数据训练）: {e}")
 
         # 创建job元数据
         job_meta = {
@@ -1440,6 +1470,8 @@ class TrainService:
             ],
             "aggregated": len(specs) > 1,          # 1.3 是否聚合训练
             "version": version,
+            # 批次3：任务类型记账（classify → --data 传目录；其余原样 yaml）
+            "task": primary_task,
             "data_yaml": str(actual_data_yaml),  # 实际用于训练的 data.yaml（可能是过滤/聚合副本）
             "label_filter": label_filter,          # 阶段0.3 标签过滤信息（无需过滤为 None）
             "aggregation": aggregation,            # 阶段1.3 聚合信息（非聚合为 None）
@@ -1841,11 +1873,25 @@ class TrainService:
         
         # 输出目录
         project_dir = self.jobs_dir / job_id
-        
+
+        # 批次3 修复①：task=classify 时 --data 传数据集目录（train/<类>/val/<类>/ 即
+        # check_cls_dataset 期待的标准 ImageFolder）；yaml 文件会被分类 trainer 直接拒绝。
+        # 其余任务（检测/分割/OBB）原样传 yaml，逐字节不变。
+        data_arg = str(data_yaml)
+        try:
+            _dj_file = self.jobs_dir / f"{job_id}.json"
+            if _dj_file.exists():
+                _dj_task = str(load_json(_dj_file).get("task") or "").strip().lower()
+                if _dj_task == "classify":
+                    data_arg = str(Path(data_yaml).parent)
+                    print(f"[start_training] {job_id} 分类任务：--data 传数据集目录 {data_arg}")
+        except Exception as _dj_e:
+            print(f"[start_training] 任务类型读取失败（按原 yaml 传参）: {_dj_e}")
+
         # 启动子进程
         cmd = [
             "python", str(train_script),
-            "--data", str(data_yaml),
+            "--data", data_arg,
             "--model", model_name,
             "--epochs", str(epochs),
             "--imgsz", str(imgsz),

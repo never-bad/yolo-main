@@ -829,7 +829,12 @@ def main():
             import shutil
             # 读取训练配置获取类别信息（最优模型选择与守门员共用）
             import yaml as _yaml_mod
-            with open(args.data, 'r') as f:
+            # 批次3 修复①接收侧：classify 的 --data 是数据集目录（check_cls_dataset 口径），
+            # 类别配置读目录内 data.yaml（classify prepare/封板已写入 names/task）；
+            # 检测/分割/OBB 的 --data 仍是 yaml 文件，原路径逐字节不变。
+            _data_p = Path(args.data)
+            _cfg_p = (_data_p / "data.yaml") if _data_p.is_dir() else _data_p
+            with open(_cfg_p, 'r', encoding='utf-8') as f:
                 data_config = _yaml_mod.safe_load(f)
             # M7 最优模型选择（Loss 判据接入）：训练稳定直接用 best.pt；
             # Loss 震荡/发散且 last.pt 跌幅可接受时改选 last.pt（收敛末尾权重更稳）
@@ -872,15 +877,24 @@ def main():
         gk = None
         try:
             try:
-                from gatekeeper import run_gatekeeper, check_loss_stability
+                from gatekeeper import run_gatekeeper, run_gatekeeper_classify, check_loss_stability
             except ImportError:
-                from src.yolo.gatekeeper import run_gatekeeper, check_loss_stability
-            gk = run_gatekeeper(
-                args.baseline,
-                str(weights_path_abs),
-                args.data,
-                normalize_class_names(data_config.get("names", []))
-            )
+                from src.yolo.gatekeeper import run_gatekeeper, run_gatekeeper_classify, check_loss_stability
+            _gk_classes = normalize_class_names(data_config.get("names", []))
+            if str(getattr(model, "task", "") or "").strip().lower() == "classify":
+                # 批次3 修复③：分类走 ClassifyMetrics.top1/top5 口径（val data 传目录）；
+                # 检测/分割/OBB 仍走 run_gatekeeper（res.box），原路径不变。
+                _gk_data = args.data if Path(args.data).is_dir() else str(Path(args.data).parent)
+                gk = run_gatekeeper_classify(
+                    args.baseline, str(weights_path_abs), _gk_data, _gk_classes
+                )
+            else:
+                gk = run_gatekeeper(
+                    args.baseline,
+                    str(weights_path_abs),
+                    args.data,
+                    _gk_classes
+                )
         except Exception as gk_e:
             import traceback as _tb
             print(f"[{datetime.now().isoformat()}] 守门员评估异常: {gk_e}\n{_tb.format_exc()}")

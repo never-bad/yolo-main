@@ -29,6 +29,18 @@ CLASS_REGRESSION_RATIO = 0.05
 # 避免"持平即晋升"的噪声抖动；0.5% 为训练模块规范口径。
 MARGIN = 0.005
 
+# ---- 批次3：分类守门员口径（首版，登记于 B3 文档，用户可后续调整）----
+# 对比位置对齐检测语义：检测在 mAP50-95 的位置比精度，分类用 top1 准确率。
+# CLASSIFY_MARGIN：非首版晋升要求 new_top1 > old_top1 + CLASSIFY_MARGIN（0.5 个百分点，
+#   与检测 MARGIN=0.005 同值；语义是准确率绝对增量）。
+# CLASSIFY_MIN_TOP1：评估有效性底线（对齐检测「mAP50_95 is None → rejected」的保守闸门）：
+#   top1 低于该值视为评估无效/模型未学到东西，保守拒绝（可人工强制覆盖）。
+#   首版直晋规则与检测完全一致：评估有效即直晋，不额外加门槛。
+# 防偏科：分类暂无逐类 AP 口径（ClassifyMetrics 无 per-class AP），首版跳过逐类比较，
+#   混淆矩阵已存于 metrics.confusion_matrix，后续可补逐类召回口径（登记待办）。
+CLASSIFY_MARGIN = 0.005
+CLASSIFY_MIN_TOP1 = 0.05
+
 # 测试集评测（predict 版）置信度扫描点：用于 AP 的 PR 曲线与"最优 F1 阈值"扫描。
 CONF_SCAN = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
@@ -622,6 +634,155 @@ def evaluate_model(weights: str, data_yaml: str, classes: list,
         }
 
 
+# --------------------------------------------------------------------------- #
+# 批次3：分类评估口径（ClassifyMetrics.top1/top5）。
+# 与检测 evaluate_model 完全分离：检测路径（res.box）一个字节不动。
+# 分类 val 的 data 必须是数据集目录（train/<类>/val/<类>/ ImageFolder），
+# yaml 会被 BaseValidator 引到 check_det_dataset 崩溃（安装包 validator.py:174-177）。
+# --------------------------------------------------------------------------- #
+def evaluate_model_classify(weights: str, data_dir: str, classes: list = None,
+                            imgsz: int = None, device: str = None) -> dict:
+    """在分类数据集 val（无 val 时回退 train，与 check_cls_dataset 同口径）上评估。
+
+    Returns:
+        {accuracy_top1, accuracy_top5, speed_ms, speed_breakdown, gpu_mem_mb,
+         eval_split, error}
+        accuracy_* 为 0~1 小数，round 4 位；error 非 None 表示评估失败。
+    """
+    from ultralytics import YOLO
+
+    data_p = Path(data_dir)
+    split = "val" if (data_p / "val").is_dir() else "train"
+
+    def _err(e):
+        return {
+            "accuracy_top1": None, "accuracy_top5": None,
+            "speed_ms": None, "speed_breakdown": None, "gpu_mem_mb": None,
+            "eval_split": split, "error": str(e),
+        }
+
+    if not data_p.is_dir():
+        return _err(f"分类评估 data 必须是数据集目录（收到: {data_dir}）")
+
+    try:
+        model = YOLO(_resolve_weights(weights))
+        if str(getattr(model, "task", "") or "").lower() != "classify":
+            return _err(f"权重 {weights} 不是分类模型（task={getattr(model, 'task', '?')}），无法按分类口径评估")
+        gpu0 = None
+        dev = device or "cpu"
+        try:
+            import torch
+            if "cuda" in dev and torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+        except Exception:
+            pass
+        # 分类 val 不需要 conf/iou（argmax 口径）；split 显式传，目录内 val 缺失时回退 train
+        res = model.val(data=str(data_p), split=split, imgsz=imgsz or 224,
+                        device=dev, verbose=False, plots=False)
+        try:
+            import torch
+            if "cuda" in dev and torch.cuda.is_available():
+                gpu0 = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+        except Exception:
+            pass
+
+        def _num(v):
+            try:
+                return None if v is None else round(float(v), 4)
+            except (TypeError, ValueError):
+                return None
+
+        speed = getattr(res, "speed", None) or {}
+
+        def _spd(k):
+            try:
+                return round(float(speed.get(k)), 2) if speed.get(k) is not None else None
+            except Exception:
+                return None
+
+        return {
+            "accuracy_top1": _num(getattr(res, "top1", None)),
+            "accuracy_top5": _num(getattr(res, "top5", None)),
+            "speed_ms": _spd("inference"),
+            "speed_breakdown": {k: _spd(k) for k in ("preprocess", "inference", "postprocess") if _spd(k) is not None},
+            "gpu_mem_mb": gpu0,
+            "eval_split": split,
+            "error": None,
+        }
+    except Exception as e:
+        return _err(e)
+
+
+def _classify_metric_valid(m: dict) -> bool:
+    """分类评估有效性：无 error 且 top1 非空并达到 CLASSIFY_MIN_TOP1 底线。
+    对齐检测「error or mAP50_95 is None → rejected」的保守语义。"""
+    if not m or m.get("error"):
+        return False
+    t1 = m.get("accuracy_top1")
+    return t1 is not None and t1 >= CLASSIFY_MIN_TOP1
+
+
+def run_gatekeeper_classify(baseline_weights, new_weights, data_dir, classes=None,
+                            margin: float = CLASSIFY_MARGIN,
+                            device: str = None) -> dict:
+    """分类守门员：首版直晋 / 非首版 top1 对比（阈值口径见文件头常量登记）。
+
+    返回结构与检测 run_gatekeeper 对齐（result/promoted/eval_split/new_metrics/
+    old_metrics/class_ap/regressed_classes/report），批次4b/前端可共用解析。
+    分类无逐类 AP → class_ap 恒 {}、regressed_classes 恒 []（防偏科口径待后续批次）。
+    """
+    new_metrics = evaluate_model_classify(new_weights, data_dir, classes, device=device)
+
+    if not _classify_metric_valid(new_metrics):
+        why = new_metrics.get("error") or (
+            f"top1={new_metrics.get('accuracy_top1')} 低于有效性底线 "
+            f"CLASSIFY_MIN_TOP1={CLASSIFY_MIN_TOP1}"
+        )
+        return _build_result(
+            "rejected", new_metrics, None, {}, [],
+            f"新分类模型在评估集上评估失败/未达底线（{why}），无法通过守门员校验。"
+            "可人工强制覆盖，或检查模型/数据集文件。"
+        )
+
+    # 首版：无旧基准直接晋升（与检测 run_gatekeeper 第2步语义一致）
+    if not baseline_weights or not Path(_resolve_weights(baseline_weights)).exists():
+        return _build_result(
+            "first_version", new_metrics, None, {}, [],
+            f"该业务首个分类模型：无旧基准可对比，直接晋升为生产版本 v1.0"
+            f"（top1={new_metrics['accuracy_top1']}, top5={new_metrics.get('accuracy_top5')}）。"
+        )
+
+    old_metrics = evaluate_model_classify(baseline_weights, data_dir, classes, device=device)
+    if not _classify_metric_valid(old_metrics):
+        return _build_result(
+            "rejected", new_metrics, old_metrics, {}, [],
+            "旧基准分类模型在评估集上评估失败/未达底线，无法完成对比；为保证生产质量暂不晋升（可人工强制覆盖）。"
+        )
+
+    new_t1 = new_metrics["accuracy_top1"]
+    old_t1 = old_metrics["accuracy_top1"]
+    target = old_t1 + margin
+    if new_t1 <= target + 1e-6:
+        return _build_result(
+            "rejected", new_metrics, old_metrics, {}, [],
+            f"新分类模型 top1 = {new_t1:.4f}，未超过历史最佳 {old_t1:.4f} + "
+            f"Margin({margin}) = {target:.4f}，拒绝晋升。"
+        )
+
+    speed_note = ""
+    if new_metrics.get("speed_ms") is not None and old_metrics.get("speed_ms") is not None:
+        speed_note = (
+            f"推理耗时 {new_metrics['speed_ms']}ms vs 旧模型 {old_metrics['speed_ms']}ms"
+            + ("（更快）" if new_metrics["speed_ms"] < old_metrics["speed_ms"] else "（更慢，请结合实际部署要求评估）")
+        )
+    return _build_result(
+        "promoted", new_metrics, old_metrics, {}, [],
+        f"新分类模型 top1 = {new_t1:.4f}（历史最佳 {old_t1:.4f}，"
+        f"增量 {new_t1 - old_t1:.4f} > Margin({margin})），晋升。"
+        f"top5 = {new_metrics.get('accuracy_top5')}。{speed_note}"
+    )
+
+
 def _pick_f1_conf(res, preference: str = "miss"):
     """best-effort：从 val 结果取 F1 最大的置信度工作点。
     取不到（曲线不可用时）返回 None —— 调用方退回默认低 conf 高召回口径。"""
@@ -915,9 +1076,18 @@ def select_best_weights(train_dir, data_yaml, classes) -> dict:
         }
 
     # Loss 不稳定且存在 last.pt：重评估 last.pt（val），若跌幅可接受则改选 last.pt
+    # 批次3：--data 为目录时是分类任务（classify 数据链），按 top1 口径重评估；
+    # 检测/分割/OBB（yaml）仍走 evaluate_model（res.box），原路径不变。
+    _is_cls = Path(data_yaml).is_dir()
+    _metric_key = "accuracy_top1" if _is_cls else "mAP50_95"
+    _metric_label = "top1" if _is_cls else "mAP50-95"  # 仅文案展示用；检测文案与 HEAD 逐字一致
     try:
-        best_metrics = evaluate_model(str(best_pt), data_yaml, classes)
-        last_metrics = evaluate_model(str(last_pt), data_yaml, classes)
+        if _is_cls:
+            best_metrics = evaluate_model_classify(str(best_pt), data_yaml, classes)
+            last_metrics = evaluate_model_classify(str(last_pt), data_yaml, classes)
+        else:
+            best_metrics = evaluate_model(str(best_pt), data_yaml, classes)
+            last_metrics = evaluate_model(str(last_pt), data_yaml, classes)
     except Exception as e:
         return {
             "weights": str(best_pt.resolve()),
@@ -926,8 +1096,8 @@ def select_best_weights(train_dir, data_yaml, classes) -> dict:
             "loss_stability": ls,
         }
 
-    best_map = best_metrics.get("mAP50_95")
-    last_map = last_metrics.get("mAP50_95")
+    best_map = best_metrics.get(_metric_key)
+    last_map = last_metrics.get(_metric_key)
     if best_map is not None and last_map is not None and last_map > 0:
         drop = (best_map - last_map) / last_map
         if drop <= BEST_LAST_GAP:
@@ -935,14 +1105,14 @@ def select_best_weights(train_dir, data_yaml, classes) -> dict:
                 "weights": str(last_pt.resolve()),
                 "selected": "last",
                 "reason": (f"训练 Loss 不稳定（{ls.get('detail', '')}），改选收敛末尾权重 last.pt"
-                           f"（mAP50-95 {last_map:.4f}，相对 best.pt {best_map:.4f} 跌幅 {drop * 100:.1f}%"
+                           f"（{_metric_label} {last_map:.4f}，相对 best.pt {best_map:.4f} 跌幅 {drop * 100:.1f}%"
                            f" ≤ 容忍 {BEST_LAST_GAP * 100:.0f}%），优先保证权重稳定性。"),
                 "loss_stability": ls,
             }
         return {
             "weights": str(best_pt.resolve()),
             "selected": "best",
-            "reason": (f"训练 Loss 不稳定，但 last.pt mAP50-95 {last_map:.4f} 相对 best.pt {best_map:.4f}"
+            "reason": (f"训练 Loss 不稳定，但 last.pt {_metric_label} {last_map:.4f} 相对 best.pt {best_map:.4f}"
                        f" 跌幅 {drop * 100:.1f}% 超过容忍 {BEST_LAST_GAP * 100:.0f}%，保留指标更优的 best.pt。"),
             "loss_stability": ls,
         }

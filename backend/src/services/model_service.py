@@ -353,7 +353,12 @@ class ModelService:
             "metrics_precision": [],
             "metrics_recall": [],
             "metrics_mAP50": [],
-            "metrics_mAP50_95": []
+            "metrics_mAP50_95": [],
+            # 批次3 修复②：分类指标序列（classify results.csv 列 metrics/accuracy_top1/top5，
+            # 安装包 ClassifyMetrics.keys）。检测 csv 无这两列 → 列表恒空 → 清理空列表后
+            # 输出与 HEAD 逐字段一致。
+            "metrics_accuracy_top1": [],
+            "metrics_accuracy_top5": []
         }
         
         try:
@@ -391,7 +396,13 @@ class ModelService:
                         history["metrics_mAP50"].append(_safe_float(row["metrics/mAP50(B)"]))
                     if "metrics/mAP50-95(B)" in row:
                         history["metrics_mAP50_95"].append(_safe_float(row["metrics/mAP50-95(B)"]))
-            
+
+                    # 批次3 修复②：分类指标列（仅 classify csv 存在；检测行不含 → 不进列表）
+                    if "metrics/accuracy_top1" in row:
+                        history["metrics_accuracy_top1"].append(_safe_float(row["metrics/accuracy_top1"]))
+                    if "metrics/accuracy_top5" in row:
+                        history["metrics_accuracy_top5"].append(_safe_float(row["metrics/accuracy_top5"]))
+
             # 清理空列表
             history = {k: v for k, v in history.items() if v}
             
@@ -416,6 +427,24 @@ class ModelService:
                     "mAP50_95": _last_valid(history.get("metrics_mAP50_95")),
                     "precision": _last_valid(history.get("metrics_precision")),
                     "recall": _last_valid(history.get("metrics_recall"))
+                }
+            elif history.get("metrics_accuracy_top1") and history.get("epochs"):
+                # 批次3 修复②：分类 final_metrics 契约（批次4b/前端使用）：
+                #   accuracy_top1 / accuracy_top5 —— 0~1 小数，精度与检测 final_metrics
+                #   同口径（_safe_float 原样 float，不额外 round；csv 本身 5 位小数）。
+                # 取最优轮次口径 = ultralytics ClassifyMetrics.fitness = (top1+top5)/2
+                # （安装包 utils/metrics.py:1496-1498），与 best.pt 选优一致。
+                # 检测/分割/OBB csv 无 accuracy 列，永远进不了本分支。
+                best_i, best_f = 0, -1.0
+                _t1 = history["metrics_accuracy_top1"]
+                _t5 = history.get("metrics_accuracy_top5") or []
+                for i in range(len(_t1)):
+                    f = ((_t1[i] or 0) + ((_t5[i] if i < len(_t5) else 0) or 0)) / 2
+                    if f > best_f:
+                        best_f, best_i = f, i
+                history["final_metrics"] = {
+                    "accuracy_top1": _t1[best_i],
+                    "accuracy_top5": _t5[best_i] if best_i < len(_t5) else None,
                 }
 
             return history

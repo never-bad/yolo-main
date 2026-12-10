@@ -69,9 +69,28 @@ async def create_model(req: CreateModelRequest):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+def _custom_weight_task(filename: str) -> str:
+    """批次3 新增⑥：custom 权重任务类型判定（文件名特征）。
+    -cls → classify；-seg → segment；-obb → obb；-pose → pose；
+    其余（含 -world / 无后缀 / best.pt 等）→ ""（未知，前端不过滤不误藏）。
+    只做文件名判定不加载权重（列表接口要快；上传方命名不规范时归未知，宁可多显示）。
+    """
+    n = filename.lower()
+    if n.endswith("-cls.pt"):
+        return "classify"
+    if n.endswith("-seg.pt"):
+        return "segment"
+    if n.endswith("-obb.pt"):
+        return "obb"
+    if n.endswith("-pose.pt"):
+        return "pose"
+    return ""
+
+
 @router.get("/custom")
 async def list_custom_models():
-    """列出用户上传的自定义预训练模型（.pt 文件）"""
+    """列出用户上传的自定义预训练模型（.pt 文件）。
+    批次3 新增⑥：附 task 字段（文件名特征判定；""=未知），供训练页按数据集类型过滤。"""
     custom_dir = settings.CUSTOM_MODELS_DIR
     models = []
     if custom_dir.exists():
@@ -79,7 +98,8 @@ async def list_custom_models():
             models.append({
                 "filename": pt.name,
                 "path": str(pt),
-                "size": pt.stat().st_size if pt.exists() else 0
+                "size": pt.stat().st_size if pt.exists() else 0,
+                "task": _custom_weight_task(pt.name)
             })
     return {"models": models}
 

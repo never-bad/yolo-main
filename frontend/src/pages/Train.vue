@@ -114,7 +114,7 @@
               <div class="version-select">
                 <label>YOLO版本</label>
                 <select v-model="selectedVersion" :disabled="training">
-                  <option v-for="(config, key) in yoloVersions" :key="key" :value="key">
+                  <option v-for="[key, config] in versionOptions" :key="key" :value="key">
                     {{ config.name }}
                   </option>
                 </select>
@@ -136,12 +136,13 @@
                 </button>
                 自定义导入的模型
               </label>
-              <select v-if="customModels.length" v-model="customSelectedPath" :disabled="training" @change="onSelectCustomModel">
+              <select v-if="filteredCustomModels.length" v-model="customSelectedPath" :disabled="training" @change="onSelectCustomModel">
                 <option value="">-- 使用上方 YOLO 预训练模型 --</option>
-                <option v-for="cm in customModels" :key="cm.path" :value="cm.path">
+                <option v-for="cm in filteredCustomModels" :key="cm.path" :value="cm.path">
                   {{ cm.filename }} ({{ (cm.size / 1024 / 1024).toFixed(1) }} MB)
                 </option>
               </select>
+              <small v-else-if="customModels.length">已导入的自定义模型均与当前数据集类型不匹配（按类型过滤后无可用项），可点「添加」上传对应类型权重</small>
               <small v-else>尚未导入自定义模型，可点「添加」上传 .pt 权重文件</small>
               <input ref="ptFile" type="file" accept=".pt" class="pt-file-input" @change="handlePtFile" />
             </div>
@@ -975,7 +976,17 @@ const crossLibraryDatasets = computed(() => {
   )
 })
 // 可作为"继续训练的已有模型"的选项：排除算法库的空白占位记录（它没有权重文件，选了必然报错）
-const baseModelOptions = computed(() => models.value.filter((m: any) => !m.empty))
+// 批次3 新增⑥：选中数据集后按其 task 过滤（classify 只显分类模型，detect/segment/obb 各显自己
+// 的类型）；类型判不出的（老档案无 task 字段）归「未知」仍显示，不误藏；未选数据集显示全部。
+const baseModelOptions = computed(() => {
+  const all = models.value.filter((m: any) => !m.empty)
+  const t = selectedDatasetTask.value
+  if (!t) return all
+  return all.filter((m: any) => {
+    const mt = String(m?.task || '').trim().toLowerCase()
+    return !mt || mt === t
+  })
+})
 // 下拉标题：业务名优先（display_name > name > model_id 原样保底）
 const modelOptTitle = (m: any): string => {
   const dn = String(m?.display_name || '').trim()
@@ -1083,8 +1094,8 @@ const yoloVersions = {
       { size: 'x', name: 'XLarge (最准)' }
     ]
   },
-  v11: { 
-    name: 'YOLO11', 
+  v11: {
+    name: 'YOLO11',
     models: [
       { size: 'n', name: 'Nano (最快)' },
       { size: 's', name: 'Small' },
@@ -1094,6 +1105,35 @@ const yoloVersions = {
     ]
   }
 }
+
+// ===== 批次3 新增⑥：官方基座权重按数据集任务类型过滤 =====
+// 规则：选中数据集 task=classify → 只显 -cls 系列；detect/segment/obb → 只显各自系列；
+// 未选数据集 → 显示全部（现状）。分类官方权重走与现有官方权重同款的
+// generateModelName → prepare-weights / ensure_local_base_weights 镜像下载缓存机制。
+// ultralytics 官方分类资产只有 v8/v11 两代（v5/v9/v10 无 -cls 发布），如实只列这两代。
+const CLS_VERSION_KEYS = ['v8', 'v11'] as const
+// 当前主数据集的任务类型（未选/未知 → ''，不过滤）
+const selectedDatasetTask = computed((): string => {
+  if (!trainForm.value.dataset_id) return ''
+  const ds = datasets.value.find((d: any) => d.dataset_id === trainForm.value.dataset_id)
+  if (!ds) return ''
+  const t = String(ds?.task || '').trim().toLowerCase()
+  return ['detect', 'segment', 'obb', 'classify'].includes(t) ? t : ''
+})
+// 按任务生成官方权重名（与 generateModelName 同规则，加任务后缀）
+const officialNameFor = (version: string, size: string, task: string): string => {
+  const base = version === 'v11' ? `yolo11${size}` : `yolo${version}${size}`
+  const suffix = task === 'classify' ? '-cls' : task === 'segment' ? '-seg' : task === 'obb' ? '-obb' : ''
+  return `${base}${suffix}.pt`
+}
+// YOLO 版本下拉：分类只列有官方 -cls 资产的版本；其余任务/未选集不变
+const versionOptions = computed(() => {
+  const entries = Object.entries(yoloVersions)
+  if (selectedDatasetTask.value === 'classify') {
+    return entries.filter(([k]) => (CLS_VERSION_KEYS as readonly string[]).includes(k))
+  }
+  return entries
+})
 
 const selectedVersion = ref<keyof typeof yoloVersions>('v8')
 const selectedModelSize = ref('n')
@@ -1160,19 +1200,26 @@ const customSelectedPath = ref('')
 const uploadingPt = ref(false)
 const ptFile = ref<HTMLInputElement | null>(null)
 
+// 批次3 新增⑥：自定义权重按数据集类型过滤（接口 task 字段=文件名特征判定；
+// ''=未知仍显示，不误藏；未选数据集显示全部）
+const filteredCustomModels = computed(() => {
+  const t = selectedDatasetTask.value
+  if (!t) return customModels.value
+  return customModels.value.filter((cm: any) => {
+    const ct = String(cm?.task || '').trim().toLowerCase()
+    return !ct || ct === t
+  })
+})
+
 // 当前版本的模型列表
 const currentVersionModels = computed(() => {
   return yoloVersions[selectedVersion.value]?.models || []
 })
 
-// 生成模型名称
+// 生成模型名称（批次3 新增⑥：按选中数据集任务类型带 -cls/-seg/-obb 后缀；
+// 未选数据集/检测时与 HEAD 生成的名字逐字一致）
 const generateModelName = () => {
-  const version = selectedVersion.value
-  const size = selectedModelSize.value
-  if (version === 'v11') {
-    return `yolo11${size}.pt`
-  }
-  return `yolo${version}${size}.pt`
+  return officialNameFor(selectedVersion.value, selectedModelSize.value, selectedDatasetTask.value)
 }
 
 // 监听版本和大小变化，更新 model_name（或迁移目标架构）
@@ -1211,6 +1258,37 @@ watch(selectedVersion, (newVersion) => {
   const models = yoloVersions[newVersion]?.models
   if (models && models.length > 0) {
     selectedModelSize.value = models[0].size
+  }
+})
+
+// ===== 批次3 新增⑥：切换数据集任务类型时，把权重选择对齐到该类型 =====
+// 只做「类型不匹配才调整」，类型相同/未选集时不碰用户选择（检测行为与 HEAD 一致）。
+watch(selectedDatasetTask, (t) => {
+  if (!t || pretrainSource.value !== 'universal') return
+  // 官方版本：分类只有 v8/v11 有 -cls 资产，其它版本收敛到 v8
+  if (t === 'classify' && !(CLS_VERSION_KEYS as readonly string[]).includes(selectedVersion.value)) {
+    selectedVersion.value = 'v8'
+  }
+  // 自定义权重：已选权重类型与数据集不匹配 → 优先自动换成过滤列表里第一个同类型权重
+  // （零功能损失：用户仍能用自己上传的权重）；没有同类型可用才清回官方。未知类型不动，不误藏。
+  if (customSelectedPath.value) {
+    const cm = customModels.value.find((x: any) => x.path === customSelectedPath.value)
+    const ct = String(cm?.task || '').trim().toLowerCase()
+    if (ct && ct !== t) {
+      const alt = filteredCustomModels.value.find((x: any) => String(x?.task || '').toLowerCase() === t)
+      if (alt) {
+        customSelectedPath.value = alt.path
+        trainForm.value.model_name = alt.path
+        showToast(`已选自定义权重与数据集类型不匹配，已自动切换为 ${alt.filename}`, 'info', 4000)
+      } else {
+        customSelectedPath.value = ''
+        trainForm.value.model_name = generateModelName()
+        showToast('已选自定义权重与数据集类型不匹配，已切回官方预训练权重', 'info', 4000)
+      }
+    }
+  }
+  if (!customSelectedPath.value) {
+    trainForm.value.model_name = generateModelName()
   }
 })
 
@@ -1348,8 +1426,11 @@ const autoPickBaseModel = async () => {
   const inScope = (m: any) => presetLibraryRootId.value
     ? (m.library_root_id || m.model_id) === presetLibraryRootId.value
     : m.business === biz
+  // 批次3 新增⑥：自动匹配也按数据集任务类型过滤（未知类型不过滤，不误藏）
+  const dsTask = selectedDatasetTask.value
   const candidates = models.value.filter(
     (m: any) => !m.empty && inScope(m) && m.status === 'production_ready'
+      && (!dsTask || !String(m?.task || '').trim() || String(m.task).trim().toLowerCase() === dsTask)
   ).sort((a: any, b: any) => numOfVersion(b.version) - numOfVersion(a.version))
   if (candidates.length) {
     trainForm.value.base_model_id = candidates[0].model_id
@@ -1391,13 +1472,14 @@ const getDatasetStatus = (dataset: any) => {
   return dataset.status || '未知'
 }
 
-// 数据集卡片的任务类型徽标（与标注页同一口径）：detect/segment/obb → 检测/分割/旋转框。
+// 数据集卡片的任务类型徽标（与标注页同一口径）：detect/segment/obb/classify → 检测/分割/旋转框/分类。
 // 训练页要按任务选模型（yolov8n-obb.pt 等），卡片上直接标出来免得选错。
-const taskOf = (ds: any): 'detect' | 'segment' | 'obb' => {
+// 批次3 修复④：补 classify 徽标「分类」（此前分类集被错标「目标检测」）。
+const taskOf = (ds: any): 'detect' | 'segment' | 'obb' | 'classify' => {
   const t = String(ds?.task || '').trim().toLowerCase()
-  return t === 'segment' || t === 'obb' ? t : 'detect'
+  return t === 'segment' || t === 'obb' || t === 'classify' ? t : 'detect'
 }
-const TASK_BADGE: Record<string, string> = { detect: '目标检测', segment: '实例分割', obb: '旋转框检测' }
+const TASK_BADGE: Record<string, string> = { detect: '目标检测', segment: '实例分割', obb: '旋转框检测', classify: '分类' }
 const taskBadgeLabel = (ds: any) => TASK_BADGE[taskOf(ds)]
 
 // 检查数据集是否已准备（允许 prepared 和 uploaded 状态）
@@ -1491,13 +1573,20 @@ const loadCustomModels = async () => {
     const result = await listCustomModels()
     customModels.value = result.models || []
     // 默认用客户上传的模型（仅页面进入第一次生效，后续尊重用户手动选择）
-    if (!autoPickedCustom && !isBusinessPretrain.value && customModels.value.length) {
+    // 批次3：默认挑选走按类型过滤后的列表（分类集不会默认选中检测权重）
+    const pickList = filteredCustomModels.value
+    if (!autoPickedCustom && !isBusinessPretrain.value && pickList.length) {
       autoPickedCustom = true
-      customSelectedPath.value = customModels.value[0].path
-      trainForm.value.model_name = customModels.value[0].path
+      customSelectedPath.value = pickList[0].path
+      trainForm.value.model_name = pickList[0].path
     }
     // 若当前选中了已存在的自定义模型，保持状态
     if (customSelectedPath.value && !customModels.value.some(cm => cm.path === customSelectedPath.value)) {
+      customSelectedPath.value = ''
+      trainForm.value.model_name = generateModelName()
+    }
+    // 批次3：已选自定义权重被类型过滤隐藏时清掉选择，避免下拉显示与实选不一致
+    if (customSelectedPath.value && !filteredCustomModels.value.some((cm: any) => cm.path === customSelectedPath.value)) {
       customSelectedPath.value = ''
       trainForm.value.model_name = generateModelName()
     }
