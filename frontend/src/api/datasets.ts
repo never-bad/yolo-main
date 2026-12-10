@@ -41,10 +41,14 @@ export const cancelUpload = async (uploadId: string) => {
   return data
 }
 
-export const prepareDataset = async (datasetId: string, splitRatio?: any, classes?: string[]) => {
+/** B2/2a：keepSplits 仅 classify 生效（后端 detect/segment/obb 传了也忽略）。
+ *  true=保留包内 train/val 划分；显式 false=拆平 val 并入 train；
+ *  缺省不传该字段（后端默认保留，Q6）。不传 keepSplits 时请求体与旧版逐字段一致。 */
+export const prepareDataset = async (datasetId: string, splitRatio?: any, classes?: string[], keepSplits?: boolean | null) => {
   const { data } = await api.post(`/datasets/${datasetId}/prepare`, {
     split_ratio: splitRatio,
-    classes
+    classes,
+    ...(keepSplits !== undefined ? { keep_splits: keepSplits } : {})
   }, { timeout: 0 })
   return data
 }

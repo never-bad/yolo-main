@@ -19,6 +19,9 @@ model_service = ModelService()
 class PrepareRequest(BaseModel):
     split_ratio: Optional[Dict[str, float]] = {"train": 0.7, "val": 0.15, "test": 0.15}
     classes: Optional[list[str]] = None
+    # B2/2a（仅 classify 生效，detect/segment/obb 传了也忽略）：
+    # true/不传=保留包内 train/val 划分（缺省=保留，Q6）；显式 false=拆平 val 并入 train
+    keep_splits: Optional[bool] = None
 
 class UpdateDatasetRequest(BaseModel):
     description: Optional[str] = None
@@ -185,7 +188,8 @@ async def prepare_dataset(dataset_id: str, request: PrepareRequest):
         result = await dataset_service.prepare_dataset(
             dataset_id,
             request.split_ratio,
-            request.classes
+            request.classes,
+            keep_splits=request.keep_splits,
         )
     except DatasetValidationError as e:
         # 先写回失败态（内部已 try/except，不会覆盖下面的 400），再返回可读原因

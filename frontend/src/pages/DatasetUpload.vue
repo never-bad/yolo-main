@@ -167,6 +167,7 @@
             <h3 class="dataset-name" @click="viewDataset(dataset)" title="点击查看数据集文件夹结构">
               {{ dsTitle(dataset) }}
               <span v-if="dataset.task === 'classify'" class="badge badge-classify" title="分类（整图打标）数据集：类别 = 上传时的文件夹名">分类</span>
+              <span v-if="dataset.task === 'classify' && dataset.user_keep_splits === true" class="badge badge-keep-splits" title="封板时保留你上传的 train/val 划分（仅对无验证集图的类别补抽）">保留上传划分</span>
               <span v-if="bucketBadge(dataset).text" :class="'badge ' + bucketBadge(dataset).cls">{{ bucketBadge(dataset).text }}</span>
               <span v-if="validationBadge(dataset).text" :class="'badge ' + validationBadge(dataset).cls" :title="validationBadge(dataset).tip">{{ validationBadge(dataset).text }}</span>
               <span v-if="alignmentBadge(dataset).text" :class="'badge ' + alignmentBadge(dataset).cls" :title="alignmentBadge(dataset).tip">{{ alignmentBadge(dataset).text }}</span>
@@ -353,6 +354,10 @@
               <span class="stat-label">任务类型</span>
               <span class="stat-value">{{ taskLabel(viewerDetail || viewingDataset) }}</span>
             </div>
+            <div class="stat-item" v-if="(viewerDetail || viewingDataset)?.task === 'classify' && (viewerDetail || viewingDataset)?.user_keep_splits === true">
+              <span class="stat-label">划分方式</span>
+              <span class="stat-value"><span class="badge badge-keep-splits" title="封板时保留你上传的 train/val 划分（仅对无验证集图的类别补抽）">保留上传划分</span></span>
+            </div>
             <div class="stat-item" v-if="classDistText(viewerDetail || viewingDataset)">
               <span class="stat-label">类别分布</span>
               <span class="stat-value">{{ classDistText(viewerDetail || viewingDataset) }}</span>
@@ -515,6 +520,27 @@
       :target-model-id="alignPending?.target || null"
       @confirmed="onAlignConfirmed"
     />
+
+    <!-- B2/2a 分类上传保留划分询问框（仅 classify + train_val 布局弹出；检测/分割/OBB 不弹） -->
+    <div v-if="keepSplitAsk" class="modal-mask" @click.self="resolveKeepSplitAsk(null)">
+      <div class="modal keep-split-modal">
+        <h3>该数据集已带 train/val 划分，是否保留？</h3>
+        <p class="modal-sub">{{ keepSplitAsk.fileName }}</p>
+        <div class="keep-split-options">
+          <button type="button" class="keep-split-option primary" @click="resolveKeepSplitAsk(true)">
+            <b>保留我的划分（推荐）</b>
+            <small>封板时保留你的 train/val，一张不动；仅对没有验证集图的类别按 20% 补抽（已有 val 的类别不补差）。</small>
+          </button>
+          <button type="button" class="keep-split-option secondary" @click="resolveKeepSplitAsk(false)">
+            <b>拆平重划（val 并入 train，封板时统一重划）</b>
+            <small>把 val 里的图并回 train，封板时按每类 8:2 统一重新划分（与现行分类封板一致）。</small>
+          </button>
+        </div>
+        <div class="modal-actions">
+          <button class="secondary" @click="resolveKeepSplitAsk(null)" title="不选择：按平台缺省处理（保留划分）">跳过（默认保留）</button>
+        </div>
+      </div>
+    </div>
 
     <!-- 封板/灌桶数量门槛设置弹窗 -->
     <div v-if="thresholdOpen" class="modal-mask" @click.self="thresholdOpen = false">
@@ -1331,6 +1357,91 @@ const sealMsg = (res: any, head: string) => {
 //   3) 成功后必须刷新列表 —— 旧 id 那一行已经失效。
 const isClassifyDataset = (d: any) => String(d?.task || '').trim().toLowerCase() === 'classify'
 
+// ===== B2/2a 上传保留划分询问框（仅 classify + 包内 train/val 都有图时弹） =====
+// 布局判定只在浏览器端做（zip 中央目录只读成员名，不解压图片），不依赖 prepare 新字段——
+// 后端 8000 旧代码 prepare 响应无 split_layout 时询问框照样能弹（待主会话重启后端联调）。
+// 判定规则对齐后端 analyze_dataset_layout（dataset_service.py:781）：
+//   顶层 train/ 或 val/ 存在 → split 模式；类别 = train|val 下第一层子目录；
+//   train 与 val 都识别到类别图片 → train_val（否则 train_only，不弹框）。
+//   过滤隐藏文件/__MACOSX/预览图（_result/_predict/_detect），后缀白名单同 IMG_SUFFIX。
+const F2_IMG_SUFFIX = ['.jpg', '.jpeg', '.png', '.bmp', '.webp']
+const F2_EXCLUDE_STEMS = ['_result', '_predict', '_detect']
+
+// 只读 zip 中央目录（EOCD + central directory），拿全部成员名；非 zip / 读不出返回 null
+const readZipEntryNames = async (file: File): Promise<string[] | null> => {
+  try {
+    const size = file.size
+    if (size < 22) return null
+    const tailLen = Math.min(size, 22 + 65535)
+    const tail = new Uint8Array(await file.slice(size - tailLen).arrayBuffer())
+    const dv = new DataView(tail.buffer)
+    let eocd = -1
+    for (let i = tail.length - 22; i >= 0; i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break }
+    }
+    if (eocd < 0) return null
+    const count = dv.getUint16(eocd + 10, true)
+    const cdOffset = dv.getUint32(eocd + 16, true)
+    const cdSize = dv.getUint32(eocd + 12, true)
+    if (cdOffset + cdSize > size) return null  // zip64 等异常布局：交给后端预检兜底
+    const cd = new Uint8Array(await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer())
+    const cdv = new DataView(cd.buffer)
+    const dec = new TextDecoder('utf-8')
+    const names: string[] = []
+    let p = 0
+    for (let i = 0; i < count && p + 46 <= cd.length; i++) {
+      if (cdv.getUint32(p, true) !== 0x02014b50) break
+      const nameLen = cdv.getUint16(p + 28, true)
+      const extraLen = cdv.getUint16(p + 30, true)
+      const commentLen = cdv.getUint16(p + 32, true)
+      names.push(dec.decode(cd.subarray(p + 46, p + 46 + nameLen)))
+      p += 46 + nameLen + extraLen + commentLen
+    }
+    return names
+  } catch {
+    return null  // 解析失败不挡上传：布局判不出来就不弹框（缺省=保留，与后端一致）
+  }
+}
+
+// 与后端 analyze_dataset_layout 同规则的纯前端判定：返回 'train_val' | 'train_only' | null（无法判定）
+const detectClassifyLayout = (names: string[]): 'train_val' | 'train_only' | null => {
+  const files: string[][] = []
+  let hasSplit = false
+  for (const rel of names) {
+    const s = rel.replace(/\\/g, '/').trim()
+    const parts = s.split('/').filter(p => p !== '' && p !== '.')
+    if (!parts.length) continue
+    const low = parts.map(p => p.toLowerCase())
+    if (low.some(p => p.startsWith('.')) || low.includes('__macosx')) continue
+    if (parts.length >= 2 && (low[0] === 'train' || low[0] === 'val')) hasSplit = true
+    if (s.endsWith('/')) continue  // 目录条目
+    const name = low[low.length - 1]
+    const dot = name.lastIndexOf('.')
+    if (dot < 0 || !F2_IMG_SUFFIX.includes(name.slice(dot))) continue
+    const stem = name.slice(0, dot)
+    if (F2_EXCLUDE_STEMS.some(k => stem.endsWith(k))) continue
+    files.push(parts)
+  }
+  if (!hasSplit) return 'train_only'  // 无 train/val 顶层：准备后归 train_only，不弹框
+  const seen = { train: false, val: false }
+  for (const parts of files) {
+    const top = parts[0].toLowerCase()
+    if ((top === 'train' || top === 'val') && parts.length >= 3) seen[top as 'train' | 'val'] = true
+  }
+  return seen.train && seen.val ? 'train_val' : 'train_only'
+}
+
+// 询问框状态：null=不弹；选择 keep=true/false，直接关框/跳过 → 缺省不传（后端默认保留）
+const keepSplitAsk = ref<{ fileName: string, resolve: (v: boolean | null) => void } | null>(null)
+const askKeepSplits = (fileName: string) => new Promise<boolean | null>((resolve) => {
+  keepSplitAsk.value = { fileName, resolve }
+})
+const resolveKeepSplitAsk = (v: boolean | null) => {
+  const ask = keepSplitAsk.value
+  keepSplitAsk.value = null
+  ask?.resolve(v)
+}
+
 // 每类 8:2 预估（与后端同规则：验证集 = ceil(每类张数 × 20%)，至少 1 张，训练集至少留 1 张）
 const classifySplitPlan = (d: any): Array<{ name: string, total: number, train: number, val: number }> => {
   const counts = d?.class_counts || {}
@@ -1339,6 +1450,53 @@ const classifySplitPlan = (d: any): Array<{ name: string, total: number, train: 
     const val = Math.min(Math.max(Math.ceil(total * 0.2), 1), Math.max(total - 1, 0))
     return { name, total, train: total - val, val }
   })
+}
+
+// ===== B2/2b 保留路径封板确认框：三列真实数字（保留 train X / 保留 val Y / 补抽 Z） =====
+// 数字来源：prepare 响应/meta 的 split_counts（B2 契约：{"train":{类别:张数},"val":{...}}）。
+// 后端无独立预检接口（B2 文档只给 seal 响应三列），确认框在封板前按 split_counts 用与
+// _seal_classify_keep_split（dataset_service.py:5206-5227）完全相同的规则计算预估：
+//   仅 val=0 的类别补抽 ceil(n×0.2)、n≤1 抽 0、train 保底 1；已有 val 的类别不补差；
+//   n==1 独苗不补抽、警告放行（文案与后端 :5217 逐字一致）。
+// 拿不到 split_counts（旧后端/旧数据）→ 不编数，只讲规则。
+const classifyKeepSealPlan = (d: any) => {
+  const sc = d?.split_counts
+  if (!sc || typeof sc !== 'object' || !sc.train || typeof sc.train !== 'object') return null
+  const train: Record<string, number> = {}
+  const val: Record<string, number> = {}
+  for (const k of Object.keys(sc.train)) train[k] = Number(sc.train[k]) || 0
+  for (const k of Object.keys(sc.val || {})) val[k] = Number((sc.val || {})[k]) || 0
+  const classes = Array.from(new Set([...Object.keys(train), ...Object.keys(val)])).sort()
+  let keptTrain = 0, keptVal = 0, supplemented = 0
+  const warnings: string[] = []
+  const suppClasses: Record<string, number> = {}
+  for (const c of classes) {
+    const n = train[c] || 0
+    const v = val[c] || 0
+    keptTrain += n
+    keptVal += v
+    if (v > 0) continue  // 已有 val：一张不动，不补差（Q10）
+    if (n <= 1) {
+      if (n === 1) warnings.push(`类别「${c}」只有 1 张图且无验证集图，无法补抽（全留训练集），已放行`)
+      continue
+    }
+    let pick = Math.ceil(n * 0.2)
+    if (n - pick < 1) pick = n - 1  // train 保底 1
+    if (pick > 0) { supplemented += pick; suppClasses[c] = pick }
+  }
+  return { keptTrain, keptVal, supplemented, warnings, suppClasses }
+}
+
+// 保留路径确认文案：三列真实数字 + 补抽口径 + 独苗警告（后端同文案）
+const classifyKeepSealConfirmText = (d: any) => {
+  const plan = classifyKeepSealPlan(d)
+  const head = '将保留你上传的 train/val 划分（已有验证集图的类别一张不动、不补差）；仅对没有 val 的类别按 20% 从 train 补抽（训练集至少留 1 张）。'
+  if (!plan) return `${head}\n（暂无各类别 train/val 张数统计，实际数字以封板结果为准。）\n确定封板？`
+  const suppNote = Object.keys(plan.suppClasses).length
+    ? `（补抽类别：${Object.keys(plan.suppClasses).map(c => `${c} ${plan.suppClasses[c]} 张`).join('、')}）`
+    : '（仅无 val 的类别）'
+  const warnLines = plan.warnings.length ? `\n⚠ ${plan.warnings.join('\n⚠ ')}` : ''
+  return `${head}\n保留 train ${plan.keptTrain} 张 / 保留 val ${plan.keptVal} 张 / 补抽 ${plan.supplemented} 张${suppNote}${warnLines}\n确定封板？`
 }
 
 // 分类封板确认文案：能拿到 class_counts 就摆真实数字，拿不到只讲规则，不编数
@@ -1355,6 +1513,14 @@ const classifySealResultText = (res: any, oldId = '') => {
   const sp = res?.class_splits
   const newId = String(res?.new_id || '')
   const tail = newId && newId !== oldId ? `\n新数据集：${newId}` : ''
+  // B2/2b 保留路径：响应带 seal_kept_user_splits / sealed_split.kept_user_splits 时，
+  // 念三列真实数字（kept_train/kept_val/supplemented 顶层字段）+ 后端 warnings（独苗放行）
+  if (res?.seal_kept_user_splits === true || res?.sealed_split?.kept_user_splits === true) {
+    const kt = Number(res?.kept_train ?? 0), kv = Number(res?.kept_val ?? 0), su = Number(res?.supplemented ?? 0)
+    const warns: string[] = Array.isArray(res?.sealed_split?.warnings) ? res.sealed_split.warnings : []
+    const warnTail = warns.length ? `\n⚠ ${warns.join('\n⚠ ')}` : ''
+    return `封板完成（保留上传划分）：保留 train ${kt} 张 / 保留 val ${kv} 张 / 补抽 ${su} 张${warnTail}${tail}`
+  }
   const parts = (sp && typeof sp === 'object')
     ? Object.keys(sp).map((k) => {
         const s: any = (sp as any)[k] || {}
@@ -1369,7 +1535,12 @@ const classifySealResultText = (res: any, oldId = '') => {
 const sealDatasetItem = async (d: any) => {
   // 分类数据集：独立路径 —— 比例固定 8:2（不问用户），失败不提供 force 兜底
   if (isClassifyDataset(d)) {
-    if (!(await showConfirm(classifySealConfirmText(d)))) return
+    // B2/2b：user_keep_splits=true → 保留路径确认框（三列真实数字）；
+    // false/null（旧数据/拆平集）确认框与 HEAD 逐字一致。
+    const confirmText = d?.user_keep_splits === true
+      ? classifyKeepSealConfirmText(d)
+      : classifySealConfirmText(d)
+    if (!(await showConfirm(confirmText))) return
     sealingDataset.value = d.dataset_id
     try {
       const res = await sealDst(d.dataset_id, false)
@@ -1609,6 +1780,7 @@ const uploadFile = async () => {
   const mode = uploadMode.value  // B-49：快照上传目的，防止准备期间用户切换导致封板分支误判
   const taskType = uploadTask.value  // 快照任务类型（上传成功后可能切换，本次上传按快照声明）
   const libId = uploadLibraryId.value  // B-50：快照归属库（上传成功后下拉自动清空，卡片/toast 用快照）
+  const uploadFileBlob = selectedFile.value  // B2/2a：快照本次上传的 zip（上传口随后清空，询问框还要读它的成员名）
   const controller = new AbortController()
   uploadAbort.value = controller
   currentUploadId.value = genUploadId()
@@ -1643,7 +1815,18 @@ const uploadFile = async () => {
     // 上传成功后自动准备（后台执行，无需用户额外操作）
     preparingIds.value.add(result.dataset_id)
     try {
-      await prepareDst(result.dataset_id)
+      // B2/2a：仅分类训练集上传弹「保留划分」询问框（检测/分割/OBB 一律不弹，测试集直封流程不弹）。
+      // 布局在前端按 zip 成员名判定（train+val 都有类别图 = train_val）；判定失败不弹框。
+      // 选保留 → keep_splits=true；选拆平 → false；关框/跳过 → 不传（后端缺省=保留，Q6）。
+      let keepSplits: boolean | null | undefined = undefined
+      if (taskType === 'classify' && mode === 'train') {
+        const names = await readZipEntryNames(uploadFileBlob)
+        if (names && detectClassifyLayout(names) === 'train_val') {
+          const choice = await askKeepSplits(uploadFileBlob.name)
+          if (choice !== null) keepSplits = choice
+        }
+      }
+      await prepareDst(result.dataset_id, undefined, undefined, keepSplits)
       if (uploadCancelled.value) return
       if (mode === 'test') {
         // 直接上传测试集：准备完成后自动封板为 held-out 测试集（含泄漏检查）
@@ -1854,7 +2037,8 @@ const consumeFocus = () => {
 // 关闭全部弹窗后恢复原值；keep-alive 切走页面时也必须恢复，避免把锁带到别的页面。
 const anyModalOpen = computed(() =>
   !!viewingDataset.value || !!filePreview.value || !!bindDialog.value ||
-  thresholdOpen.value || alignConfirmOpen.value || createLibraryOpen.value)
+  thresholdOpen.value || alignConfirmOpen.value || createLibraryOpen.value ||
+  !!keepSplitAsk.value)  // B2/2a 保留划分询问框同样锁滚动
 let _savedBodyOverflow = ''
 let _bodyLocked = false
 const lockBodyScroll = () => {
@@ -2192,6 +2376,12 @@ onActivated(() => {
   background: #e3edfb;
   color: #1f4e8c;
   border: 1px solid #a9c6ec;
+}
+/* B2/2a：保留上传划分标识（user_keep_splits=true 的分类集；样式与现有徽标同构） */
+.badge-keep-splits {
+  background: #d4efdf;
+  color: #1e7e4a;
+  border: 1px solid #9ed4b4;
 }
 /* P2-3：标注校验失败徽标（悬浮看明细） */
 .badge-invalid {
@@ -3029,6 +3219,50 @@ button {
   justify-content: flex-end;
   gap: 10px;
   margin-top: 8px;
+}
+
+/* ===== B2/2a 保留划分询问框：两个大选项按钮（竖排，各带一行说明） ===== */
+.keep-split-modal {
+  width: 520px;
+}
+
+.keep-split-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 6px 0 10px;
+}
+
+.keep-split-option {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border-radius: 10px;
+  padding: 12px 14px;
+  cursor: pointer;
+  line-height: 1.5;
+}
+
+.keep-split-option b {
+  display: block;
+  font-size: 0.95rem;
+  margin-bottom: 4px;
+}
+
+.keep-split-option small {
+  display: block;
+  font-size: 0.8rem;
+  opacity: 0.85;
+}
+
+.keep-split-option.secondary {
+  background: #f4f6f9;
+  border: 1px solid #cbd5e0;
+  color: #2d3748;
+}
+
+.keep-split-option.secondary:hover {
+  background: #e9edf3;
 }
 
 .primary {

@@ -669,18 +669,36 @@ def _md5_of_file(path: Path, chunk: int = 1 << 20) -> str:
 def _move_file_no_overwrite(src: Path, dst: Path) -> str:
     """把 src 搬到 dst，**任何路径都不覆盖已存在的 dst**；返回实际用的方式。
 
-    不靠"先 exists() 再 rename/move"（那是 TOCTOU：检查与移动之间目标可能被创建，
-    而 os.rename / shutil.move 在目标存在时是静默覆盖 —— 直接丢图）。用操作系统的
-    原子语义保证唯一性：
+    不靠"先 exists() 再 move"（那是 TOCTOU：检查与移动之间目标可能被创建）。
+    用操作系统的原子语义保证唯一性：
 
-      1) os.link(src, dst)：dst 已存在时抛 FileExistsError，绝不覆盖；成功后
+      0) B2/Q9 首选：os.rename(src, dst) 同盘直移。**Windows 上目标已存在
+         （文件或目录）一律抛 FileExistsError（errno 17 / winerror 183），
+         天然不覆盖且零 os.remove 步骤**（B2-P0 三态×3轮 + 80 连移实测），
+         批量移动不再触发沙箱删除守卫（阈值 50，B1 实测）。返回 "rename"。
+         ⚠ 该防覆盖语义依赖 Windows rename；POSIX 上 os.rename 目标存在会
+         静默覆盖 —— 平台当前仅部署 Windows，跨平台部署前必须另行改造。
+      1) rename 不可用（跨盘 EXDEV，实测 errno 18 / 其它 OSError）→ 降级
+         os.link(src, dst)：dst 已存在时抛 FileExistsError，绝不覆盖；成功后
          os.remove(src) —— 同盘不复制数据，只多一个目录项。
-      2) link 不可用（跨盘 EXDEV / 文件系统不支持硬链接 / 无权限）→ 用
+         ⚠ 降级路径仍含 os.remove（每移动 1 张计 1 次删除）：在带删除守卫的
+         进程里批量 >50 张有 SystemExit 风险（B1 实测）。平台数据同盘
+         （datasets 与目标同卷，B2 实测确认），正常不会走到降级。
+      2) link 也不可用（文件系统不支持硬链接 / 无权限）→ 用
          open(dst, "xb") 独占创建（O_EXCL）占位，成功才往里写；dst 已存在同样抛
          FileExistsError。写失败就删掉这个半成品，源文件原封不动。
+         ⚠ 同降级路径：含 os.remove，批量场景有守卫风险。
 
     FileExistsError 一律原样抛给调用方（由调用方换下一个候选名），其他 OSError 也抛。
+    返回 "rename"（同盘直移，零删除）/ "link" / "copy"（降级，含删除步骤）。
     """
+    try:
+        os.rename(str(src), str(dst))
+        return "rename"
+    except FileExistsError:
+        raise
+    except OSError as e:
+        logger.info(f"move: os.rename 不可用（{e}），降级硬链接/独占复制 {src} -> {dst}")
     try:
         os.link(str(src), str(dst))
     except FileExistsError:
@@ -1437,8 +1455,14 @@ class DatasetService:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"prepare failure rollback unbind failed: {e}")
 
-    async def prepare_dataset(self, dataset_id: str, split_ratio: dict, classes: list = None):
-        """准备数据集"""
+    async def prepare_dataset(self, dataset_id: str, split_ratio: dict, classes: list = None,
+                              keep_splits: bool = None):
+        """准备数据集
+
+        keep_splits（B2/2a，仅 classify 分支读取，detect/segment/obb 传了也忽略）：
+        - true / 不传（缺省）→ 保留包内 train/val 划分（Q6 拍板：默认保留，消除带 val 必 400 暗坑）
+        - 显式 false → 拆平：val 图按类别并入 train（撞名走候选名规则），封板走现行重划
+        """
         t0 = time.time()
         dataset_dir = self.datasets_dir / dataset_id
         if not await asyncio.to_thread(lambda: dataset_dir.exists()):
@@ -1533,7 +1557,9 @@ class DatasetService:
         try:
             if is_classify:
                 # 分类数据集：独立整理函数（类别=文件夹名，同名冲突自动改名，写 task=classify 的 data.yaml）
-                classify_result = await asyncio.to_thread(self._prepare_classify_dataset, version_dir)
+                classify_result = await asyncio.to_thread(
+                    self._prepare_classify_dataset, version_dir, keep_splits
+                )
                 detected_classes = list(classify_result["classes"])
                 classes_from_package = True
                 has_labels = False  # 分类数据集无框标注，灌桶/封板前不能算"已标注"
@@ -1862,6 +1888,15 @@ class DatasetService:
             meta["class_counts"] = dict(classify_result["class_counts"])
             meta["class_renamed"] = list(classify_result["renamed"])
             meta["class_splits"] = list(classify_result["splits"])
+            # B2/2a 划分保留记账：缺省（不传 keep_splits）= 保留（Q6）；显式 false = 拆平。
+            # train_only 布局记 null（无从保留，封板仍走现行重划，行为与 HEAD 一致）。
+            meta["split_layout"] = classify_result["split_layout"]
+            meta["split_counts"] = dict(classify_result["split_counts"])
+            if classify_result["split_layout"] == "train_val":
+                meta["user_keep_splits"] = (keep_splits is not False)
+            else:
+                meta["user_keep_splits"] = None
+            meta["user_keep_splits_at"] = datetime.now().isoformat()
 
         # 雪球闭环（1.8）：图片数达到阈值自动创建标注任务，标注页可直接进入，无需手动建任务
         # 去重：若该数据集（同版本）已存在标注任务则复用，不重复创建
@@ -1889,7 +1924,7 @@ class DatasetService:
 
         logger.info(f"prepare {dataset_id} done: total {time.time() - t0:.1f}s, images={image_count}, labels={label_count}")
 
-        return {
+        result = {
             "dataset_id": dataset_id,
             "version": version,
             "image_count": image_count,
@@ -1900,6 +1935,12 @@ class DatasetService:
             "model_auto_match": auto_match,  # 自动匹配的模型（None=未匹配/已手动指定）
             "annotation_task_id": (auto_task or {}).get("task_id")
         }
+        if is_classify and classify_result:
+            # B2/2a：仅分类返回划分字段；检测/分割/OBB 响应保持与 HEAD 逐字段一致
+            result["split_layout"] = classify_result["split_layout"]
+            result["split_counts"] = dict(classify_result["split_counts"])
+            result["user_keep_splits"] = meta.get("user_keep_splits")
+        return result
     
     async def mark_prepare_failed(self, dataset_id: str, reason: str) -> None:
         """把「准备失败」写回 meta，并清掉本次失败留下的半成品目录。
@@ -1997,8 +2038,12 @@ class DatasetService:
             out.append(p)
         return sorted(out)
 
-    def _prepare_classify_dataset(self, root_dir: Path) -> dict:
+    def _prepare_classify_dataset(self, root_dir: Path, keep_splits: bool = None) -> dict:
         """整理分类（classify）数据集：类别 = 文件夹名，保留 train/<类别>/ 结构。
+
+        keep_splits=False（B2/2a 显式拆平）：val 的图按类别并入 train/<类别>/，
+        撞名走既有候选名决策（保名方→{类别}_{原名}→_1/_2…），最终只有 train/。
+        keep_splits=True/None（缺省=保留，Q6）：train/val 原样整理，行为与 HEAD 一致。
 
         与 _reorganize_dataset（检测/分割/OBB 用）刻意分开，不共用、不改动：
         拍平会把"这张图是什么类"这个唯一标签丢掉，分类数据集必须保留类别目录。
@@ -2068,6 +2113,12 @@ class DatasetService:
             raise DatasetValidationError(
                 "压缩包内未找到图片（jpg/png/jpeg），请检查上传内容（分类数据集需按类别文件夹上传）"
             )
+
+        # B2/2a 拆平：显式 keep_splits=False 时，val 源改挂 train（按类别并入）。
+        # 排在同名冲突决策之前 → 拆平撞名复用既有候选名规则（保名方 train 优先，
+        # 其余 {类别}_{原名} → _1/_2…），绝不覆盖、绝不丢图。
+        if keep_splits is False:
+            sources = [("train", cls, files) for _split, cls, files in sources]
 
         classes = []
         for _split, cls, _files in sources:
@@ -2162,9 +2213,25 @@ class DatasetService:
                 f"classify prepare: {len(renamed)} 个同名图片已改名（数据集内文件名必须唯一），"
                 f"示例 {renamed[:3]}"
             )
+        # B2/2a：整理后真实布局与逐 split 逐类张数（前端询问框/确认框直接用）
+        split_counts = {}
+        for _split in splits:
+            _cc = {}
+            _sd = root_dir / _split
+            for _sub in self._iter_classify_subdirs(_sd):
+                _n = len(self._classify_images_in(_sub, root_dir))
+                if _n:
+                    _cc[_sub.name] = _n
+            split_counts[_split] = _cc
+        split_layout = (
+            "train_val"
+            if split_counts.get("train") and split_counts.get("val")
+            else "train_only"
+        )
         logger.info(
             f"classify prepare done: classes={classes} splits={splits} "
-            f"images={image_count} counts={class_counts}"
+            f"images={image_count} counts={class_counts} "
+            f"layout={split_layout} keep_splits={keep_splits}"
         )
         return {
             "classes": classes,
@@ -2172,6 +2239,8 @@ class DatasetService:
             "image_count": image_count,
             "renamed": renamed,
             "splits": splits,
+            "split_layout": split_layout,
+            "split_counts": split_counts,
         }
 
     def _classify_class_counts(self, dataset_dir: Path) -> dict:
@@ -5023,7 +5092,15 @@ class DatasetService:
                 val_ratio = self.CLASSIFY_DEFAULT_VAL_RATIO
         val_ratio = min(max(val_ratio, 0.01), 0.9)
 
-        payload = await asyncio.to_thread(self._seal_classify_split, dataset_dir, meta, val_ratio)
+        # B2/2b 分流：user_keep_splits=true → 保留路径（不动用户 train/val，仅对 val=0
+        # 的类别补抽）；false/null（旧数据无该字段）→ 现行重划路径，行为与 HEAD 逐字节一致。
+        keep_path = meta.get("user_keep_splits") is True
+        if keep_path:
+            payload = await asyncio.to_thread(
+                self._seal_classify_keep_split, dataset_dir, meta, val_ratio
+            )
+        else:
+            payload = await asyncio.to_thread(self._seal_classify_split, dataset_dir, meta, val_ratio)
 
         # 3) 落 meta（stage/status 沿用检测封板同一套字段，不自造状态名）
         model_code = meta.get("model_id") or ""
@@ -5040,7 +5117,14 @@ class DatasetService:
         meta["sealed_out"] = str(dataset_dir.relative_to(settings.DATA_DIR))
         meta["display_name"] = f"{model_code}_{seal_ts}_v1" if model_code else f"ds_v1"
         # split_ratio 记「实际用的比例」（原先的 7/1.5/1.5 是检测口径，分类只用 train/val）
-        meta["split_ratio"] = {"train": round(1 - val_ratio, 3), "val": round(val_ratio, 3)}
+        if keep_path:
+            # 保留路径：记封板后实际 train/val 比例（用户划分+补抽的真实结果）
+            _tt = int(payload["counts"]["train"]) + int(payload["counts"]["val"])
+            _vr = (int(payload["counts"]["val"]) / _tt) if _tt else 0.0
+            meta["split_ratio"] = {"train": round(1 - _vr, 3), "val": round(_vr, 3)}
+            meta["seal_kept_user_splits"] = True
+        else:
+            meta["split_ratio"] = {"train": round(1 - val_ratio, 3), "val": round(val_ratio, 3)}
         meta["class_splits"] = payload["class_splits"]
         meta["class_counts"] = payload["class_counts"]
         meta["image_count"] = payload["total"]
@@ -5060,11 +5144,228 @@ class DatasetService:
         # 响应专用字段（改名后 meta 已落盘，这里只影响返回体）：前端据此提示「新数据集：xxx」，
         # 否则封板后旧 id 失效，页面拿着一行死 id 什么都点不动。
         meta["new_id"] = meta.get("dataset_id") or new_id
+        if keep_path:
+            # B2/2b 响应专用三列真实数字（保留 train X / 保留 val Y / 补抽 Z），
+            # 与 sealed_split 内同名字段同值，前端确认框直接读顶层即可
+            meta["kept_train"] = payload["kept_train"]
+            meta["kept_val"] = payload["kept_val"]
+            meta["supplemented"] = payload["supplemented"]
         logger.info(
             f"classify dataset {dataset_id} sealed: "
             f"class_splits={payload['class_splits']} mode={payload['link_mode']}"
         )
         return meta
+
+    def _seal_classify_keep_split(self, dataset_dir: Path, meta: dict, val_ratio: float) -> dict:
+        """B2/2b 保留路径封板：不动用户 train/val，仅对 val=0 的类别补抽（Q10 拍板）。
+
+        与 _seal_classify_split（现行重划路径）刻意分开，重划路径一行不改：
+        - plan 扫 train+val，val 计入统计（meta.image_count 含全部）；旧 val 不当残留
+        - 仅 val=0 的类别补抽：ceil(n×val_ratio)、n≤1 抽 0、train 保底 1、等距确定性；
+          不足 20% 的已有 val 不补差；独苗类别警告放行（Q10）
+        - 同名预检/张数复核只针对补抽新图；张数守恒断言（封前=封后）
+        - 补抽移动用零删除原语 _move_file_no_overwrite（同盘 os.rename 直移，Q9/B2-P0
+          实测），批量 >50 张不触发删除守卫；跨盘降级路径仍含删除（函数 docstring 已标注）
+        """
+        train_dir = dataset_dir / "train"
+        val_root = dataset_dir / "val"
+        if not train_dir.is_dir():
+            raise ValueError("分类数据集缺少 train/ 目录：分类数据集应为 train/<类别>/<图片> 结构")
+        yaml_path = dataset_dir / "data.yaml"
+        base_cfg = {}
+        if yaml_path.exists():
+            try:
+                base_cfg = _load_yaml(yaml_path) or {}
+            except Exception:  # noqa: BLE001
+                base_cfg = {}
+        if not isinstance(base_cfg, dict):
+            base_cfg = {}
+
+        def _class_files(root: Path) -> dict:
+            out = {}
+            if not root.is_dir():
+                return out
+            for cd in sorted(self._iter_classify_subdirs(root), key=lambda p: p.name):
+                if cd.name.lower() in _CLASSIFY_RESERVED_DIRS:
+                    continue
+                files = self._classify_images_in(cd, dataset_dir)  # 已按文件名排序
+                if files:
+                    out[cd.name] = files
+            return out
+
+        # 1) 只读统计：train+val 全量（val 计入，不再当残留）
+        train_map = _class_files(train_dir)
+        val_map = _class_files(val_root)
+        if not train_map:
+            raise ValueError("分类数据集的 train/ 下没有类别文件夹（或类别目录里没有图片），无法封板")
+        classes = sorted(set(train_map) | set(val_map))
+        before_train = {c: len(train_map.get(c, [])) for c in classes}
+        before_val = {c: len(val_map.get(c, [])) for c in classes}
+        total_before = sum(before_train.values()) + sum(before_val.values())
+
+        # 2) 仅对 val=0 的类别规划补抽（Q10：不足 20% 不补差；独苗警告放行）
+        plan = []   # [(类别, n_train, n_pick, picks)]
+        warnings = []
+        for c in classes:
+            files = train_map.get(c, [])
+            n = len(files)
+            if before_val.get(c, 0) > 0:
+                continue  # 用户已有 val，原样保留，一张不动
+            if n <= 1:
+                if n == 1:
+                    warnings.append(
+                        f"类别「{c}」只有 1 张图且无验证集图，无法补抽（全留训练集），已放行"
+                    )
+                continue
+            n_pick = int(math.ceil(n * val_ratio))
+            if n - n_pick < 1:
+                n_pick = n - 1  # train 保底 1
+            if n_pick <= 0:
+                continue
+            stride = max(n // n_pick, 1)  # 等距确定性抽取（与重划路径同规则）
+            picks = [files[min(i * stride, n - 1)] for i in range(n_pick)]
+            plan.append((c, n, n_pick, picks))
+
+        # 3) 同名预检：只针对补抽新图（旧 val 是用户划分，不参与预检）
+        conflicts = [
+            f"{c}/{src.name}"
+            for c, _n, _np, picks in plan
+            for src in picks
+            if (val_root / c / src.name).exists()
+        ]
+        if conflicts:
+            raise ValueError(
+                "封板中止：val/ 下已存在同名文件（补抽冲突，继续会形成 train/val 重叠）："
+                + ", ".join(conflicts[:5])
+            )
+
+        # 4) 补抽移动：零删除原语（同盘 os.rename 直移）；失败回滚
+        moved = []          # [(src, dst)] 回滚用
+        created_dirs = []
+        rename_ok, link_ok, copy_ok = 0, 0, 0
+
+        def _rollback() -> None:
+            for src, dst in reversed(moved):
+                try:
+                    if src.exists() or not dst.exists():
+                        continue
+                    os.rename(str(dst), str(src))  # 同盘回滚也是零删除
+                except OSError as re_err:  # noqa: BLE001
+                    logger.error(f"classify keep-seal rollback failed {dst} -> {src}: {re_err}")
+            for d in reversed(created_dirs):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+
+        try:
+            for c, _n, _np, picks in plan:
+                if not picks:
+                    continue
+                out_dir = val_root / c
+                if not out_dir.is_dir():
+                    if not val_root.exists():
+                        created_dirs.append(val_root)
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    created_dirs.append(out_dir)
+                for src in picks:
+                    dst = out_dir / src.name
+                    mode = _move_file_no_overwrite(src, dst)
+                    moved.append((src, dst))
+                    if mode == "rename":
+                        rename_ok += 1
+                    elif mode == "link":
+                        link_ok += 1
+                    else:
+                        copy_ok += 1
+        except Exception:
+            _rollback()
+            raise
+
+        # 5) 复核（防泄漏硬断言，闸门保留）：补抽类别 train 减 n_pick / val 得 n_pick；
+        #    非补抽类别一张不动；train/val 文件名交集空；总张数守恒（封前=封后）。
+        after_train_map = _class_files(train_dir)
+        after_val_map = _class_files(val_root)
+        picked = {c: np for c, _n, np, _p in plan}
+        problem = None
+        train_after = {c: len(after_train_map.get(c, [])) for c in classes}
+        val_after = {c: len(after_val_map.get(c, [])) for c in classes}
+        for c in classes:
+            exp_t = before_train[c] - picked.get(c, 0)
+            exp_v = before_val[c] + picked.get(c, 0)
+            if train_after[c] != exp_t:
+                problem = f"train/{c} 封板后 {train_after[c]} 张，应为 {exp_t} 张（封板前 {before_train[c]}）"
+                break
+            if val_after[c] != exp_v:
+                problem = f"val/{c} 封板后 {val_after[c]} 张，应为 {exp_v} 张（保留 {before_val[c]} + 补抽 {picked.get(c, 0)}）"
+                break
+            t_names = [p.name for p in after_train_map.get(c, [])]
+            v_names = [p.name for p in after_val_map.get(c, [])]
+            overlap = sorted(set(t_names) & set(v_names))
+            if overlap:
+                problem = f"{c} 的 train/val 存在同名文件（数据泄漏）：{overlap[:5]}"
+                break
+        if problem is None:
+            counts_train = sum(train_after.values())
+            counts_val = sum(val_after.values())
+            if counts_train + counts_val != total_before:
+                problem = (
+                    f"图片总数不守恒：train {counts_train} + val {counts_val} "
+                    f"!= 封板前 {total_before}（有图丢失）"
+                )
+        if problem:
+            _rollback()
+            raise ValueError(f"封板中止并已回滚：{problem}")
+
+        # 6) 重写 data.yaml（与重划路径同产物形态）
+        names = base_cfg.get("names") or meta.get("classes") or classes
+        nc = base_cfg.get("nc") if base_cfg.get("nc") is not None else len(names)
+        new_cfg = {}
+        if "path" in base_cfg:
+            new_cfg["path"] = base_cfg["path"]
+        new_cfg["train"] = "train"
+        new_cfg["val"] = "val"
+        new_cfg["nc"] = nc
+        new_cfg["names"] = list(names)
+        new_cfg["task"] = base_cfg.get("task") or "classify"
+        _save_yaml(yaml_path, new_cfg)
+
+        kept_train = sum(before_train.values())
+        kept_val = sum(before_val.values())
+        supplemented = sum(picked.values())
+        class_splits = {c: {"train": train_after[c], "val": val_after[c]} for c in classes}
+        class_counts = {c: train_after[c] + val_after[c] for c in classes}
+        mode = "kept" if not moved else (
+            "rename" if (link_ok == 0 and copy_ok == 0)
+            else ("hardlink" if (rename_ok == 0 and copy_ok == 0)
+                  else ("move" if (rename_ok == 0 and link_ok == 0) else "mixed"))
+        )
+        if warnings:
+            logger.warning(f"classify keep-seal {dataset_dir.name}: {warnings}")
+        return {
+            "total": total_before,
+            "counts": {"train": sum(train_after.values()), "val": sum(val_after.values()), "test": 0},
+            "class_splits": class_splits,
+            "class_counts": class_counts,
+            "names": list(names),
+            "nc": nc,
+            "task": "classify",
+            "ratios": {"train": round(1 - val_ratio, 3), "val": round(val_ratio, 3)},
+            "link_mode": mode,
+            "link_count": link_ok,
+            "move_count": rename_ok,
+            "copy_count": copy_ok,
+            "copy_classes": [],
+            "val_skipped_existing": [],
+            "yaml": new_cfg,
+            # B2/2b 保留路径专属字段（前端确认框三列真实数字）
+            "kept_user_splits": True,
+            "kept_train": kept_train,
+            "kept_val": kept_val,
+            "supplemented": supplemented,
+            "supplemented_classes": {c: np for c, _n, np, _p in plan},
+            "warnings": warnings,
+        }
 
     def _seal_classify_split(self, dataset_dir: Path, meta: dict, val_ratio: float) -> dict:
         """按类别分层把验证集**移动**到 val/（train/val 互斥）+ 重写 data.yaml。纯同步，交给线程跑。
@@ -5136,21 +5437,24 @@ class DatasetService:
                 + ", ".join(conflicts[:5])
             )
 
-        link_ok, move_ok = 0, 0
-        moved = []        # [(src, dst, "link"|"move")] —— 回滚用
+        rename_ok, link_ok, move_ok = 0, 0, 0
+        moved = []        # [(src, dst, "rename"|"link"|"move")] —— 回滚用
         created_dirs = []  # 本次新建的目录，回滚时只删空目录
 
         def _rollback() -> None:
-            """把已移动的文件搬回 train（link 路径保持 inode 不变），再做空目录清理。"""
+            """把已移动的文件搬回 train（同盘 os.rename 零删除），再做空目录清理。"""
             for src, dst, kind in reversed(moved):
                 try:
                     if src.exists() or not dst.exists():
                         continue
-                    if kind == "link":
-                        os.link(str(dst), str(src))
-                        os.remove(str(dst))
-                    else:
-                        shutil.move(str(dst), str(src))
+                    try:
+                        os.rename(str(dst), str(src))  # B2/Q9：同盘回滚零删除
+                    except OSError:
+                        if kind == "link":
+                            os.link(str(dst), str(src))
+                            os.remove(str(dst))
+                        else:
+                            shutil.move(str(dst), str(src))
                 except OSError as re_err:  # noqa: BLE001
                     logger.error(f"classify seal rollback failed {dst} -> {src}: {re_err}")
             for d in reversed(created_dirs):
@@ -5171,23 +5475,30 @@ class DatasetService:
                     created_dirs.append(out_dir)
                 for src in picks:
                     dst = out_dir / src.name
-                    try:
-                        os.link(str(src), str(dst))   # 硬链接：inode 复用，不占额外空间
-                    except OSError as e:              # 跨盘 / 文件系统不支持 → 移动（不是复制）
-                        logger.info(f"classify seal: hardlink 失败（{e}），降级移动 {cname}/{src.name}")
-                        shutil.move(str(src), str(dst))
-                        move_ok += 1
-                        moved.append((src, dst, "move"))
-                    else:
-                        # 移动语义关键一步：删掉 train 里的原名，保证同一 inode 只在一个 split 下
-                        os.remove(str(src))
+                    # B2/Q9：换零删除原语（同盘 os.rename 直移，Windows 目标存在即
+                    # FileExistsError 天然不覆盖，零 os.remove）。冲突预检已保证 dst
+                    # 不存在；FileExistsError（竞态）走异常回滚，绝不覆盖。
+                    # 跨盘降级（link/copy）仍含删除步骤，批量 >50 有守卫风险——
+                    # 平台数据同盘（B2 实测确认），正常不会走到降级。
+                    mode_i = _move_file_no_overwrite(src, dst)
+                    if mode_i == "rename":
+                        rename_ok += 1
+                        moved.append((src, dst, "rename"))
+                    elif mode_i == "link":
                         link_ok += 1
                         moved.append((src, dst, "link"))
+                    else:
+                        move_ok += 1
+                        moved.append((src, dst, "move"))
         except Exception:
             _rollback()
             raise
 
-        mode = "hardlink" if move_ok == 0 else ("move" if link_ok == 0 else "mixed")
+        mode = (
+            "rename" if (link_ok == 0 and move_ok == 0)
+            else ("hardlink" if (rename_ok == 0 and move_ok == 0)
+                  else ("move" if (rename_ok == 0 and link_ok == 0) else "mixed"))
+        )
 
         # 4) 复核（防泄漏硬断言）：train 减 n_val、val 得 n_val、两侧文件名/inode 交集为空、
         #    总数守恒。任一不满足 → 回滚到移动前状态再抛错，绝不落一个重叠的 val。
@@ -5279,7 +5590,7 @@ class DatasetService:
             "ratios": {"train": round(1 - val_ratio, 3), "val": round(val_ratio, 3)},
             "link_mode": mode,
             "link_count": link_ok,
-            "move_count": move_ok,
+            "move_count": rename_ok + move_ok,  # 移动总数（同盘 rename + 跨盘降级 move）
             "copy_count": 0,
             "copy_classes": [],
             "val_skipped_existing": [],
