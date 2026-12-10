@@ -871,29 +871,52 @@ class AnnotationService:
         return self.SAMPLE_NORMAL, []
     
     async def create_task(self, dataset_id: str, version: str, classes: list):
-        """创建标注任务"""
-        # 分类数据集暂不支持标注（第一步只做建库+类别识别）：明确前置拦截为业务错误
-        # （ValueError → 路由转 400），避免落到下方"未找到 images 目录"的 500/误导文案。
-        # 拦在开头：不建任务目录、不播种标注，保证"点了也不会产生半成品任务"。
-        if dataset_task(self.datasets_dir / dataset_id) == "classify":
-            raise ValueError("分类数据集暂不支持标注")
+        """创建标注任务（检测/分割/OBB 与分类共用同一入口）。
+
+        分类（classify）数据集同样建任务：图片按 <split>/<类别>/ 枚举（分类没有 images/），
+        image_id 取相对数据集根目录的路径（如 train/甲/101.jpg），条目额外带 class_name。
+        建任务对 datasets/<id>/ 始终纯只读：不写 images/、labels/、annotations/。
+        """
+        # 数据集图片一律为 datasets/{dataset_id}，无 version 子目录
+        dataset_dir = self.datasets_dir / dataset_id
+        # 数据集声明的任务类型：唯一判据（分类走目录枚举，其余走 images/ 枚举；
+        # obb 时 txt 播种按旋转框读法，9 列行不会误入分割通路）
+        ds_task = dataset_task(dataset_dir)
 
         task_id = f"task_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        task_dir = self.annotations_dir / task_id
-        
-        # 异步创建目录
-        await asyncio.to_thread(lambda: task_dir.mkdir(parents=True, exist_ok=True))
-        
-        # 获取数据集图片（数据集一律为 datasets/{dataset_id}，无 version 子目录）
-        dataset_dir = self.datasets_dir / dataset_id
 
         # 检查数据集目录是否存在（标准 YOLO 结构：images/{train,val,test} + 根 data.yaml）
+        # 放在建任务目录之前：校验失败不残留空任务目录（原先先 mkdir 再报错，会留空目录）
         if not await asyncio.to_thread(
             lambda: (dataset_dir / "data.yaml").exists()
             or (dataset_dir / "images").exists()
         ):
             raise ValueError(f"数据集 {dataset_id} 不存在或未准备，请先上传并执行 prepare")
-        
+
+        # 分类幂等去重：前端「去标注」改成先查再建，两个标签页同时进或前端判断有竞态时，
+        # 服务端再兜一层 —— 同一数据集（同版本）已有任务就直接复用，不新建、不写盘、
+        # 不碰 datasets/<id>/ 下任何文件。
+        # 仅 classify 生效：检测/分割/OBB 重复建任务可能是用户故意（如重开一轮审核），
+        # 必须继续走下面的原路径新建，行为一个字节都不改。
+        if ds_task == "classify":
+            existing = await asyncio.to_thread(
+                self.find_task_by_dataset, dataset_id, version
+            )
+            if existing:
+                logger.info(
+                    f"create_task {dataset_id}: reuse existing classify task "
+                    f"{existing['task_id']} ({existing['total_images']} imgs)"
+                )
+                # 返回结构与新建成功（_write_task_json）逐 key 一致：task_id / total_images /
+                # imported_annotations / classes。前端只读这些通用字段，多一个少一个都会静默出错。
+                # 这里刻意不加 reused 之类的额外字段，保证两次响应 key 集合完全相同。
+                return {
+                    "task_id": existing["task_id"],
+                    "total_images": existing["total_images"],
+                    "imported_annotations": existing["imported_annotations"],
+                    "classes": existing["classes"],
+                }
+
         # 在线程中执行所有同步操作
         def _create_task_sync():
             images_dir = self._find_images_dir(dataset_dir)
@@ -902,42 +925,8 @@ class AnnotationService:
             if not images_dir:
                 raise ValueError(f"数据集 {dataset_id} 中未找到图片目录，请确保已执行 prepare 操作")
 
-            # 数据集归属模型 + 类别（记录 model_id；类别权威来源 = 数据集 meta.json 的 classes，prepare 时已写入）
-            ds_meta_path = self.datasets_dir / dataset_id / "meta.json"
-            model_id, auto_classes = "", []
-            try:
-                if ds_meta_path.exists():
-                    ds_meta = load_json(ds_meta_path)
-                    model_id = ds_meta.get("model_id", "")
-                    auto_classes = ds_meta.get("classes") or []
-                else:
-                    # 标准 YOLO 结构数据集：类别从根 data.yaml 的 names 读取
-                    data_yaml = self.datasets_dir / dataset_id / "data.yaml"
-                    if data_yaml.exists():
-                        cfg = yaml.safe_load(
-                            data_yaml.read_text(encoding="utf-8")
-                        ) or {}
-                        names = cfg.get("names") or []
-                        if isinstance(names, dict):
-                            names = [
-                                names[k]
-                                for k in sorted(names, key=lambda x: int(x))
-                            ]
-                        auto_classes = [str(n) for n in names]
-            except Exception:
-                pass
-
-            # 类别跟随算法库标签字典（#6）：meta.classes 是 prepare 当时的快照，
-            # 库侧新增/改名标签后按 index 合并，建任务即拿到最新类别清单
-            auto_classes = live_classes(auto_classes, model_id)
-
-            # 类别合并：数据集 meta.classes 在前（真实类别名，class_id 顺序与已有标注对齐），
-            # 用户输入中的新增类别追加在后；两者合并去重。避免标注任务无类别导致 AI 预标注不可用
-            manual = classes or []
-            task_classes = auto_classes + [c for c in manual if c not in auto_classes]
-
-            # 数据集声明的任务类型（obb 时 txt 播种按旋转框读法，9 列行不会误入分割通路）
-            ds_task = dataset_task(dataset_dir)
+            # 数据集归属模型 + 类别清单（meta.json → 库字典实时合并 → 追加手工新增）
+            model_id, task_classes = self._resolve_task_classes(dataset_dir, classes)
 
             # 收集所有图片
             # 若 images 目录下已有 train/val/test 划分，只遍历划分目录，避免平铺图与划分子目录重复收集
@@ -1024,35 +1013,149 @@ class AnnotationService:
                     print(f"Error processing image {img_path}: {e}")
                     continue
             
-            # 保存任务元数据
-            task_meta = {
-                "task_id": task_id,
-                "dataset_id": dataset_id,
-                "version": version,
-                "classes": task_classes,
-                "model_id": model_id,
-                "created_at": datetime.now().isoformat(),
-                "items": items,
-                "imported_annotations": loaded_count  # 记录导入的标注数量
-            }
-            
-            save_json_atomic(task_dir / "task.json", task_meta)
-            
-            return {
-                "task_id": task_id,
-                "total_images": len(items),
-                "imported_annotations": loaded_count,
-                "classes": task_classes
-            }
-        
-        result = await asyncio.to_thread(_create_task_sync)
+            # 保存任务元数据（唯一写盘动作：全局 annotations/<task_id>/task.json）
+            return self._write_task_json(
+                task_id, dataset_id, version, task_classes, model_id, items, loaded_count
+            )
+
+        if ds_task == "classify":
+            # 分类：按 train|val|test/<类别>/ 枚举，条目带 class_name，不读 labels/、不播种标注
+            result = await asyncio.to_thread(
+                self._create_classify_task_sync, dataset_id, version, classes, task_id
+            )
+        else:
+            result = await asyncio.to_thread(_create_task_sync)
         # 影子库收口：仅新建任务时整表写 items（此后 has_label 由标注/导入路径逐行回填，
         # task.json 快照不带该字段，再用快照覆盖会把 PG 已标注标记冲掉）
         if result.get("task_id"):
             from src.db import shadow
             await shadow.sync_task(result["task_id"], with_items=True)
         return result
-    
+
+    def _resolve_task_classes(self, dataset_dir: Path, classes: list):
+        """读数据集归属模型 + 建任务用的类别清单（检测/分割/OBB 与分类共用）。
+
+        类别权威来源 = 数据集 meta.json 的 classes（prepare 时已写入）；无 meta.json 时
+        回退根 data.yaml 的 names。随后跟随算法库标签字典实时合并（#6：meta.classes 是
+        prepare 当时的快照，库侧新增/改名标签后按 index 合并），最后追加用户输入的新增类别
+        （数据集类别在前，class_id 顺序与已有标注对齐，避免无类别导致 AI 预标注不可用）。
+        """
+        ds_meta_path = dataset_dir / "meta.json"
+        model_id, auto_classes = "", []
+        try:
+            if ds_meta_path.exists():
+                ds_meta = load_json(ds_meta_path)
+                model_id = ds_meta.get("model_id", "")
+                auto_classes = ds_meta.get("classes") or []
+            else:
+                # 标准 YOLO 结构数据集：类别从根 data.yaml 的 names 读取
+                data_yaml = dataset_dir / "data.yaml"
+                if data_yaml.exists():
+                    cfg = yaml.safe_load(
+                        data_yaml.read_text(encoding="utf-8")
+                    ) or {}
+                    names = cfg.get("names") or []
+                    if isinstance(names, dict):
+                        names = [
+                            names[k]
+                            for k in sorted(names, key=lambda x: int(x))
+                        ]
+                    auto_classes = [str(n) for n in names]
+        except Exception:
+            pass
+
+        auto_classes = live_classes(auto_classes, model_id)
+        manual = classes or []
+        return model_id, auto_classes + [c for c in manual if c not in auto_classes]
+
+    def _write_task_json(self, task_id: str, dataset_id: str, version: str,
+                         task_classes: list, model_id: str, items: list,
+                         loaded_count: int) -> dict:
+        """落 task.json 并返回建任务结果（建任务唯一写盘动作，不在数据集目录内建任何文件）。
+
+        任务目录在这里才创建（校验与枚举全部通过之后）：失败时不会残留空任务目录。
+        """
+        task_dir = self.annotations_dir / task_id
+        task_dir.mkdir(parents=True, exist_ok=True)
+        task_meta = {
+            "task_id": task_id,
+            "dataset_id": dataset_id,
+            "version": version,
+            "classes": task_classes,
+            "model_id": model_id,
+            "created_at": datetime.now().isoformat(),
+            "items": items,
+            "imported_annotations": loaded_count  # 记录导入的标注数量
+        }
+        save_json_atomic(task_dir / "task.json", task_meta)
+        return {
+            "task_id": task_id,
+            "total_images": len(items),
+            "imported_annotations": loaded_count,
+            "classes": task_classes
+        }
+
+    def _collect_classify_images(self, dataset_dir: Path) -> list:
+        """枚举分类数据集的图片：返回 [(图片路径, 类别名), ...]。
+
+        分类数据集没有 images/：图片在 <split>/<类别>/ 下（prepare 产出 train/，压缩包
+        自带 val/ 时保留）。类别 = split 下的直接子目录名；跳过保留目录（images/labels/
+        previews/thumbnails…）、隐藏目录与 __MACOSX —— 判定口径直接复用 dataset_service
+        的分类统计（_iter_classify_subdirs / _classify_images_in / IMG_SUFFIX），
+        保证"任务里的图"与"类别计数里的图"是同一批。
+        """
+        from src.services.dataset_service import DatasetService, _CLASSIFY_RESERVED_DIRS
+
+        out = []
+        for split in ("train", "val", "test"):
+            split_dir = dataset_dir / split
+            if not split_dir.is_dir():
+                continue
+            for class_dir in DatasetService._iter_classify_subdirs(split_dir):
+                if class_dir.name.lower() in _CLASSIFY_RESERVED_DIRS:
+                    continue
+                for p in DatasetService._classify_images_in(class_dir, dataset_dir):
+                    out.append((p, class_dir.name))
+        return out
+
+    def _create_classify_task_sync(self, dataset_id: str, version: str, classes: list,
+                                   task_id: str) -> dict:
+        """分类数据集建任务：按 <split>/<类别>/ 枚举图片，不读 labels/、不播种标注。"""
+        dataset_dir = self.datasets_dir / dataset_id
+        entries = self._collect_classify_images(dataset_dir)
+        if not entries:
+            raise ValueError(
+                f"数据集 {dataset_id} 中未找到分类图片（应为 train/<类别>/ 结构），"
+                f"请确保已执行 prepare 操作"
+            )
+
+        model_id, task_classes = self._resolve_task_classes(dataset_dir, classes)
+
+        items = []
+        for img_path, class_name in entries:
+            try:
+                with Image.open(img_path) as img:
+                    width, height = img.size
+            except Exception as e:
+                print(f"Error processing image {img_path}: {e}")
+                continue
+            # image_id = 相对数据集根目录的路径：不同类别下的同名文件（甲/001.jpg 与
+            # 乙/001.jpg）天然拿到两个不同 image_id，全局唯一；image_path 与之同源
+            image_id = img_path.relative_to(dataset_dir).as_posix()
+            items.append({
+                "image_id": image_id,
+                "image_path": image_id,
+                "width": width,
+                "height": height,
+                "annotated": False,
+                "class_name": class_name,
+            })
+
+        # 分类没有 labels/ 可播种：imported_annotations 恒 0
+        return self._write_task_json(
+            task_id, dataset_id, version, task_classes, model_id, items, 0
+        )
+
     def find_task_by_dataset(self, dataset_id: str, version: str = "v1"):
         """按数据集查找已存在的标注任务（自动建任务去重用 / 标注页直达用）。
 

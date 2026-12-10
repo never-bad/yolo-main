@@ -60,8 +60,9 @@
       </div>
       <div class="form-group">
         <label>类别（逗号分隔，可选）</label>
-        <input v-model="classesInput" type="text" placeholder="留空则自动读取类别文件；多个类别用逗号分隔（中英文逗号均可）" :disabled="creatingTask" />
-        <small>提示：切换数据集会自动填充其已有类别，可在此基础上追加/删改；留空则创建时自动从类别文件读取</small>
+        <input v-model="classesInput" type="text" placeholder="留空则自动读取类别文件；多个类别用逗号分隔（中英文逗号均可）" :disabled="creatingTask || selectedIsClassify" />
+        <small v-if="selectedIsClassify" class="cls-classes-note">分类数据集的类别由文件夹名自动确定，此处无需填写（填写也不会生效）</small>
+        <small v-else>提示：切换数据集会自动填充其已有类别，可在此基础上追加/删改；留空则创建时自动从类别文件读取</small>
       </div>
       <button @click="createTask" :disabled="creatingTask || !newTask.datasetId">
         <span v-if="creatingTask" class="loading-spinner"></span>
@@ -69,7 +70,7 @@
       </button>
     </div>
 
-    <div v-if="currentTask" class="annotate-workspace">
+    <div v-if="currentTask && !isClassifyTask" class="annotate-workspace">
       <div class="sidebar">
         <!-- 计数跟着真正显示的图片走：筛/搜之后括号里是结果数，后面灰字是全量 -->
         <h3 class="list-title" @dblclick="jumpToIndex" title="双击可跳转到指定张数">
@@ -727,6 +728,121 @@
         </div>
       </div>
     </div>
+
+    <!-- 分类数据集作业区：与检测共用「创建标注任务 → 下面逐张审阅」，
+         只把画框 / AI / 分割 / 标注动作区收起来（本块不渲染画布，所以也不会挂画框事件）。
+         数据全部来自任务 items：每条带 class_name，image_path 是相对数据集根的路径
+         （如 train/甲/101.jpg）。分类没有标注框，因此不调保存标注接口。 -->
+    <div v-if="currentTask && isClassifyTask" class="annotate-workspace cls-workspace">
+      <!-- 左：类别索引（带张数） -->
+      <div class="sidebar">
+        <div v-if="clsSplits.length > 1" class="cls-split-tabs">
+          <button
+            v-for="s in clsSplits"
+            :key="s"
+            type="button"
+            :class="['cls-split-tab', { on: clsSplit === s }]"
+            @click="clsSetSplit(s)"
+          >{{ s === 'train' ? 'train（训练）' : 'val（验证）' }}</button>
+        </div>
+        <h3 class="list-title">类别 ({{ clsClassNames.length }})</h3>
+        <div v-if="!clsClassNames.length" class="empty-state">该 split 下没有图片</div>
+        <ul v-else class="cls-list">
+          <li
+            v-for="c in clsClassNames"
+            :key="c"
+            :class="['cls-item', { on: c === clsActiveClass }]"
+            :title="c + '：' + clsSplit + ' 下 ' + clsCountOf(c) + ' 张'"
+            @click="clsSelectClass(c)"
+          >
+            <span class="cls-name">{{ c }}</span>
+            <span class="cls-num">{{ clsCountOf(c) }} 张</span>
+          </li>
+        </ul>
+        <p class="cls-foot">共 {{ clsSplitItems.length }} 张图（{{ clsSplit }}）</p>
+      </div>
+
+      <!-- 中：大图 + 缩略图；顶部工具条仅保留分类相关展示 -->
+      <div class="canvas-area">
+        <h3>
+          {{ clsSplit }} / {{ clsActiveClass || '—' }}
+          <span class="cls-tag">分类</span>
+          <span v-if="clsSealed" class="cls-sealed">🔒 已封板</span>
+        </h3>
+        <div class="ai-toolbar">
+          <span class="ai-classes-label">分类类别: {{ clsClassNames.length }}个</span>
+          <span class="cls-pos">第 {{ clsActiveItem ? clsActiveIndex + 1 : 0 }} / {{ clsActiveImages.length }} 张</span>
+        </div>
+        <div class="cls-stage">
+          <template v-if="clsActiveItem">
+            <img
+              v-if="!clsImgBroken"
+              class="cls-big"
+              :src="clsImgUrl(clsActiveItem.image_path)"
+              :alt="clsActiveItem.image_id"
+              @error="clsImgBroken = true"
+            />
+            <div v-else class="cls-broken">
+              <p>图片加载失败：{{ clsActiveItem.image_id }}</p>
+              <p class="cls-dim">{{ clsImgUrl(clsActiveItem.image_path) }}</p>
+              <p class="cls-dim">检查后端静态文件服务（/static）是否正常，或该文件是否已被移动</p>
+            </div>
+          </template>
+          <div v-else class="empty-state">当前类别下没有图片</div>
+        </div>
+        <div class="cls-thumbs">
+          <button
+            v-for="(it, i) in clsActiveImages"
+            :key="it.image_id"
+            type="button"
+            :class="['cls-thumb', { on: i === clsActiveIndex }]"
+            :title="it.image_id"
+            @click="clsSelectItem(it.image_id)"
+          >
+            <img :src="clsImgUrl(it.image_path)" :alt="it.image_id" loading="lazy" />
+            <span class="cls-thumb-name">{{ clsFileOf(it) }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 右：当前类别下拉（改类别 = 移动文件） -->
+      <div class="annotations-panel">
+        <div class="ann-panel-header"><h3>当前图片</h3></div>
+        <div class="cls-block">
+          <div class="cls-row">
+            <span class="cls-label">图片：</span>
+            <span class="cls-path">{{ clsActiveItem ? clsActiveItem.image_path : '—' }}</span>
+          </div>
+          <div class="cls-row">
+            <span class="cls-label">当前类别：</span>
+            <select
+              ref="clsSelectEl"
+              class="cls-select"
+              :value="clsActiveClass"
+              :disabled="clsSealed || clsMoving || !clsActiveItem || clsClassNames.length < 2"
+              :title="clsSealed ? '已封板，不可修改类别' : '把当前图片改到其它类别（等于移动到目标类别文件夹）'"
+              @change="clsOnChangeClass"
+            >
+              <option v-for="c in clsClassNames" :key="c" :value="c">{{ c }}</option>
+            </select>
+          </div>
+          <div class="cls-row">
+            <span class="cls-label">张数：</span>
+            <span>{{ clsCountOf(clsActiveClass) }} 张（{{ clsSplit }} 共 {{ clsSplitItems.length }} 张）</span>
+          </div>
+          <p v-if="clsMoving" class="cls-dim">移动中…</p>
+          <div v-if="clsMoveTip" class="cls-move-tip">{{ clsMoveTip }}</div>
+          <p v-if="clsSealed" class="cls-lock-tip">🔒 已封板，不可修改类别（只读）</p>
+        </div>
+        <p v-if="!clsSealed" class="cls-hint">
+          改类别＝把图片移到目标类别文件夹。改完停在原类别、落到原下标（被移走那张后面的图顶上来）；原类别被清空才切到目标类别。
+          图片外观不会随类别变化。
+        </p>
+        <p v-else class="cls-hint">
+          该数据集已封板：可以照常翻图、查看类别与张数，类别下拉已锁定，不可修改类别。
+        </p>
+      </div>
+    </div>
   </div>
   <!-- AI 标注模型设置弹窗（多引擎可同时检测） -->
   <div v-if="showModelCfg" class="modal-overlay" @click.self="closeModelCfg">
@@ -941,6 +1057,8 @@ import type { BBox } from '@/api/annotations'
 import { createAnnotationTask, findAnnotationTask, getTaskItems, getImageAnnotation, saveAnnotation as saveAnn, exportAnnotations, exportReviewedZip, clearAiAnnotations, clearAllAnnotations, cleanTaskOverlaps, cleanAuditMeta, importYoloLabels, deleteTaskImage } from '@/api/annotations'
 import { autoLabelImage, interactiveLabelImage, pointLabelImage, erasePolygonRegion, startBatchLabel, getBatchProgress, stopBatchLabel, auditBatchStart, listAuditClassify, dupScanStart, getDupScanStatus, stopDupScan, getSamConfig, updateSamConfig, getSamModels, getSamTrainedVersions, auditImage, listAuditIssues } from '@/api/sam'
 import { listDatasets, approveDatasetReview } from '@/api/datasets'
+// 分类作业区：改类别 = 调后端把文件移到目标类别文件夹（只此一个新增接口）
+import { reclassifyClassifyImage, getDatasetTree } from '@/api/datasets'
 import { showConfirm, showPrompt, showAlert } from '@/composables/useDialog'
 import { downloadFile } from '@/utils/download'
 import { showToast } from '@/utils/toast'
@@ -1101,6 +1219,12 @@ const taskOf = (ds: any): 'detect' | 'segment' | 'obb' | 'classify' => {
 }
 const TASK_BADGE: Record<string, string> = { detect: '目标检测', segment: '实例分割', obb: '旋转框检测', classify: '分类' }
 const taskBadgeLabel = (ds: any) => TASK_BADGE[taskOf(ds)]
+
+// 当前建任务表单选中的数据集是不是分类：分类的类别由文件夹名决定，类别输入框禁用
+const selectedIsClassify = computed(() => {
+  const d = (datasets.value || []).find((x: any) => x.dataset_id === newTask.value.datasetId)
+  return String(d?.task || '').trim().toLowerCase() === 'classify'
+})
 
 // 标注页只展示"已准备"的数据集（未准备无法创建标注任务）
 const preparedDatasets = computed(() => {
@@ -2399,9 +2523,10 @@ const createTask = async () => {
   // 读不到（如尚未标注过的新数据集）时用输入框填写的类别兜底，避免标注任务无类别导致"请先设置类别"
   const rawClasses = (classesInput.value || '').trim()
   // 兼容中英文逗号分隔（", " / "， "混用均可）
-  const inputClasses = rawClasses
+  // 分类数据集的类别由文件夹名决定，手输没有意义：一律不传（后端会以目录为准）
+  const inputClasses = selectedIsClassify.value ? undefined : (rawClasses
     ? rawClasses.split(/[,，]/).map((s: string) => s.trim()).filter(Boolean)
-    : undefined
+    : undefined)
   
   creatingTask.value = true
   try {
@@ -2437,8 +2562,13 @@ const loadTaskItems = async () => {
   loadingItems.value = true
   try {
     const result = await getTaskItems(currentTask.value)
-    items.value = result.items
     taskDatasetId.value = result.dataset_id || ''
+    // 分类任务：先按磁盘真值校正快照里的过期路径，再落 items。
+    // 若先赋 items 再校正，Vue 会先用旧路径渲染一帧 → 必然 404。
+    const rawItems = result.items || []
+    items.value = rawItems.some((it: any) => !!it?.class_name)
+      ? await clsHealClassifyItems(result.dataset_id || '', rawItems)
+      : rawItems
     taskModelId.value = result.model_id || ''
     // 每次进入任务重置：存在困难/空白样本时弹一次提醒（「知道了」仅本次会话生效）
     suggestPrompted.value = false
@@ -2597,11 +2727,14 @@ const restoreAnnotateState = async () => {
   if (!currentTask.value) return
   try {
     const result = await getTaskItems(currentTask.value)
-    items.value = result.items
     // 刷新恢复必须和 loadTaskItems 一样回填数据集 id：
     // taskDatasetMeta / dsTask 全靠它取，漏了之后刷新页面（URL 参数已被 replace 清掉）
     // 会把分割/OBB 数据集退回 detect，轮廓筛选和旋转框工具条凭空消失。
     taskDatasetId.value = result.dataset_id || ''
+    const rawItems = result.items || []
+    items.value = rawItems.some((it: any) => !!it?.class_name)
+      ? await clsHealClassifyItems(result.dataset_id || '', rawItems)
+      : rawItems
     taskModelId.value = result.model_id || ''
     if (result.classes && result.classes.length > 0) {
       classes.value = result.classes
@@ -5498,9 +5631,12 @@ const handleKeydown = (e: KeyboardEvent) => {
   const tag = (e.target as HTMLElement)?.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
   if (!currentTask.value || loadingAnnotation.value) return
+  // 分类任务没有画布/标注框：保存、撤销重做、抠图、描轮廓、清空等快捷键一律不生效（只保留翻图）
+  const clsMode = isClassifyTask.value
 
   // Ctrl/Cmd 组合键
   if (e.ctrlKey || e.metaKey) {
+    if (clsMode) return
     const k = e.key.toLowerCase()
     if (k === 's') {
       e.preventDefault()
@@ -5518,6 +5654,7 @@ const handleKeydown = (e: KeyboardEvent) => {
 
   // 空格：按住平移（只在画布未被聚焦交互时启用）
   if (e.code === 'Space') {
+    if (clsMode) return
     e.preventDefault()
     spaceDown.value = true
     return
@@ -5555,6 +5692,7 @@ const handleKeydown = (e: KeyboardEvent) => {
     case 'f':
     case 'F':
       // 快捷键 F：恢复画面大小（适配窗口）。描轮廓/抠图时左键被占用，复位视图走键盘
+      if (clsMode) break
       e.preventDefault()
       fitView()
       break
@@ -5562,20 +5700,21 @@ const handleKeydown = (e: KeyboardEvent) => {
     case 'E':
       // 快捷键 E：边缘增强叠加层开关（规范 v1.3 §1.6 判边辅助）。
       // 判边是给描轮廓用的，检测/旋转框任务下按钮已隐藏，快捷键一并失效
-      if (!isSegTask.value) break
+      if (clsMode || !isSegTask.value) break
       edgeOverlayOn.value = !edgeOverlayOn.value
       onEdgeOverlayToggle()
       break
     case 's':
     case 'S':
       // 快捷键 S：顶点吸附开关（C 类不可见边界按物理线索画时关掉）。仅分割任务
-      if (!isSegTask.value) break
+      if (clsMode || !isSegTask.value) break
       snapToEdgeOn.value = !snapToEdgeOn.value
       onSnapToggle()
       break
     case 'g':
     case 'G':
       // 快捷键 G：进出智能抠图（点哪儿抠哪儿，一键出分割标注）
+      if (clsMode) break
       e.preventDefault()
       toggleCutoutMode()
       break
@@ -5583,17 +5722,21 @@ const handleKeydown = (e: KeyboardEvent) => {
     case 'd':
     case 'D':
       e.preventDefault()
+      // 分类没有画布/标注：翻图走自己的类别内序列，不能落到检测的 selectImage（会去拉不存在的标注 JSON）
+      if (clsMode) { clsStep(1); break }
       nextImage()
       break
     case 'ArrowLeft':
     case 'a':
     case 'A':
       e.preventDefault()
+      if (clsMode) { clsStep(-1); break }
       prevImage()
       break
     case 'c':
     case 'C':
       // 快捷键 C：一键清空当前图片的所有标注框（不删图片本身，Ctrl+Z 可撤销）
+      if (clsMode) break
       e.preventDefault()
       clearAllBoxes()
       break
@@ -5733,6 +5876,41 @@ const handleUrlEntry = async () => {
   await enterDataset(dsId)
 }
 
+// 分类数据集自动建任务：同一次页面会话只提交一次。
+// 目的：连续点「去标注」/路由参数抖动时，不让同一个数据集刷出多个任务。
+// 后端已有 classify 幂等（同数据集返回已有任务）作为兜底，但前端不依赖它。
+const clsAutoCreateTried = ref(false)
+
+// 分类数据集自动建任务（只服务 task === 'classify'；检测/分割/OBB 仍走原 createTask）。
+// 失败必须把原因说清楚（取后端 detail）并让出 loading，页面停在上方表单，不白屏、不转圈。
+const autoCreateClassifyTask = async (dsId: string): Promise<boolean> => {
+  creatingTask.value = true
+  try {
+    // 分类的类别由目录名决定，这里固定不传 classes（与 createTask 的分类分支同口径）
+    const result = await createAnnotationTask(dsId, newTask.value.version || 'v1', undefined)
+    currentTask.value = result.task_id
+    if (result.classes && result.classes.length > 0) {
+      classes.value = result.classes
+      classesInput.value = result.classes.join(', ')
+    }
+    if (result.imported_annotations > 0) importedCount.value = result.imported_annotations
+    await loadTaskItems()
+    saveAnnotateState()
+    return true
+  } catch (e: any) {
+    const raw = e?.response?.data?.detail
+    const detail = typeof raw === 'string' && raw
+      ? raw
+      : (Array.isArray(raw) && raw[0]?.msg ? String(raw[0].msg) : (e?.message || '未知错误'))
+    if (!e?.__toastShown) {
+      showToast('自动创建标注任务失败：' + detail + '（可在上方表单点「创建任务」重试）', 'error', 6000)
+    }
+    return false
+  } finally {
+    creatingTask.value = false
+  }
+}
+
 // 直接进入某个数据集的标注任务（直达与缓存态跳转共用）
 const enterDataset = async (dsId: string) => {
   await loadDatasets()
@@ -5761,7 +5939,23 @@ const enterDataset = async (dsId: string) => {
         await router.replace({ path: '/annotate' })
       }
     } else {
-      await createTask()  // 无任务 → 自动创建（后端 prepare 已建则由 find 命中，此处兜底）
+      // 分类数据集：没查到任务就自动建一个，直接进审阅区（用户不用再点「创建任务」）
+      const isCls = String(ds?.task || '').trim().toLowerCase() === 'classify'
+      if (isCls) {
+        if (clsAutoCreateTried.value) {
+          // 本会话已经试过一次：不再重复提交，明确告诉用户怎么继续，避免刷出多个任务
+          showToast('本次会话已尝试过自动创建任务，为避免重复建任务不再自动提交；可点上方「创建任务」，或刷新页面重试', 'info', 6000)
+          return
+        }
+        clsAutoCreateTried.value = true
+        const created = await autoCreateClassifyTask(dsId)
+        // 建成功后同样清掉 URL 参数，刷新不会重复触发直达
+        if (created && route.query.dataset_id) {
+          await router.replace({ path: '/annotate' })
+        }
+        return
+      }
+      await createTask()  // 检测/分割/OBB：原逻辑不变（无任务 → 手动/雪球闭环自动建）
     }
   } catch (e: any) {
     if (!e?.__toastShown) showToast('进入标注任务失败: ' + (e.response?.data?.detail || e.message), 'error', 4000)
@@ -5782,6 +5976,298 @@ watch(
   },
   { flush: 'post' }
 )
+
+// ==================================================================
+// 分类任务作业区（数据集 task === 'classify'）
+// 与检测共用「创建标注任务 → 下面逐张审阅」：数据全部来自任务 items。
+// 分类条目的 image_id / image_path 都是相对数据集根的路径（train/甲/101.jpg），
+// 并额外带 class_name（所属文件夹名）。分类没有标注框：
+// 不渲染画布 → 不挂画框事件、不调保存标注接口。
+// ==================================================================
+const clsSplit = ref<'train' | 'val'>('train')
+const clsPickedClass = ref('')
+const clsActiveId = ref('')
+const clsMoving = ref(false)
+const clsImgBroken = ref(false)
+const clsMoveTip = ref('')
+const clsSelectEl = ref<HTMLSelectElement | null>(null)
+let clsMoveTipTimer: any = null
+
+// 任务所属数据集：taskDatasetId 在 items 回填后才可用，建任务瞬间用表单值兜底
+const clsDatasetId = computed(() => taskDatasetId.value || newTask.value.datasetId || '')
+// 判定照 isSegTask / isObbTask 的模式写：直接看数据集声明的 task
+const isClassifyTask = computed(() => {
+  if (!currentTask.value) return false
+  // 任务条目带 class_name 就一定是分类任务：不依赖 datasets 列表是否已加载
+  // （刷新恢复时 items 比 loadDatasets 先到，只按数据集元数据判定会漏掉分类形态）
+  if (items.value.some((it: any) => !!it?.class_name)) return true
+  const id = clsDatasetId.value
+  const d = (datasets.value || []).find((x: any) => x.dataset_id === id)
+  return String(d?.task || '').trim().toLowerCase() === 'classify'
+})
+const clsSealed = computed(() => {
+  const d = taskDatasetMeta.value
+  if (!d) return false
+  return !!d.sealed_at || String(d.stage || '') === 'sealed'
+})
+const clsItemSplit = (it: any) => String(it?.image_path || '').split('/')[0] || 'train'
+const clsFileOf = (it: any) => String(it?.image_path || '').split('/').pop() || ''
+// train/val 只按 items 里的真实路径决定：没有 val 图就不出现 val 切换
+const clsSplits = computed<Array<'train' | 'val'>>(() => {
+  const seen = new Set<string>()
+  for (const it of items.value) {
+    if (!it?.class_name) continue
+    const sp = clsItemSplit(it)
+    if (sp === 'train' || sp === 'val') seen.add(sp)
+  }
+  return (['train', 'val'] as const).filter((sp) => seen.has(sp)) as Array<'train' | 'val'>
+})
+const clsSplitItems = computed(() =>
+  items.value.filter((it: any) => !!it?.class_name && clsItemSplit(it) === clsSplit.value))
+const clsClassNames = computed(() => {
+  const out: string[] = []
+  for (const it of clsSplitItems.value) if (!out.includes(it.class_name)) out.push(it.class_name)
+  // 张数多的类别在前（同张数按名称），默认落在最大类别上，审阅时少点一次
+  return out.sort((a, b) =>
+    clsSplitItems.value.filter((it: any) => it.class_name === b).length -
+    clsSplitItems.value.filter((it: any) => it.class_name === a).length ||
+    a.localeCompare(b, 'zh'))
+})
+const clsCountOf = (c: string) => (c ? clsSplitItems.value.filter((it: any) => it.class_name === c).length : 0)
+const clsCountIn = (split: string, c: string) =>
+  items.value.filter((it: any) => it?.class_name === c && clsItemSplit(it) === split).length
+// 选中的类别不存在（改类别后目录变了）时兜底到第一个类别
+const clsActiveClass = computed(() =>
+  clsClassNames.value.includes(clsPickedClass.value) ? clsPickedClass.value : (clsClassNames.value[0] || ''))
+const clsActiveImages = computed(() =>
+  clsSplitItems.value.filter((it: any) => it.class_name === clsActiveClass.value))
+const clsActiveIndex = computed(() => {
+  const i = clsActiveImages.value.findIndex((it: any) => it.image_id === clsActiveId.value)
+  return i >= 0 ? i : 0
+})
+const clsActiveItem = computed(() => clsActiveImages.value[clsActiveIndex.value] || null)
+
+// 分类条目的 image_path 是相对数据集根的（train/甲/101.jpg），必须补 datasets/<id>/ 前缀；
+// 检测条目的 image_path 本身已含 datasets/<id>/，这里用正则兜底避免重复拼接。
+const clsImgUrl = (p: string) => {
+  const clean = String(p || '').replace(/\\/g, '/').replace(/^\//, '').replace(/^(backend\/)?data\//, '')
+  const withRoot = /^datasets\//.test(clean) ? clean : `datasets/${clsDatasetId.value}/${clean}`
+  return '/prod-api/static/' + encodeURI(withRoot)
+}
+
+// 换图后重置图片加载失败状态
+watch(clsActiveItem, () => { clsImgBroken.value = false })
+// 当前 split 在任务条目里不存在（如只有 val、或 val 被移空）时退回第一个可用 split
+watch(clsSplits, (list) => {
+  if (list.length && !list.includes(clsSplit.value)) clsSplit.value = list[0]
+}, { immediate: true })
+// 换任务：分类浏览状态归零
+watch(currentTask, () => {
+  clsSplit.value = 'train'
+  clsPickedClass.value = ''
+  clsActiveId.value = ''
+  clsMoveTip.value = ''
+  clsImgBroken.value = false
+})
+
+const clsShowMoveTip = (text: string) => {
+  clsMoveTip.value = text
+  if (clsMoveTipTimer) clearTimeout(clsMoveTipTimer)
+  clsMoveTipTimer = setTimeout(() => { clsMoveTip.value = '' }, 10000)
+}
+const clsSelectClass = (name: string) => {
+  if (name === clsActiveClass.value) return
+  clsPickedClass.value = name
+  clsActiveId.value = ''
+}
+const clsSelectItem = (id: string) => { clsActiveId.value = id }
+// 键盘翻图（←/→ 或 A/D）：只在当前类别内循环，和缩略图点击同一套状态
+const clsStep = (delta: number) => {
+  const list = clsActiveImages.value
+  if (!list.length || clsMoving.value) return
+  const i = clsActiveIndex.value
+  clsActiveId.value = list[(i + delta + list.length) % list.length].image_id
+}
+const clsSetSplit = (sp: 'train' | 'val') => {
+  if (clsSplit.value === sp) return
+  clsSplit.value = sp
+  clsPickedClass.value = ''
+  clsActiveId.value = ''
+}
+// 下拉框 DOM 值回滚：失败/原地不动时 activeClass 不变，Vue 不会重写 value
+const clsSyncSelect = () => {
+  if (clsSelectEl.value) clsSelectEl.value.value = clsActiveClass.value
+}
+
+
+// 校正分类任务 items 里已经过期的路径：task.json 是建任务时的快照，改类别（移动文件）
+// 不会回写快照，刷新页面后仍会按旧路径取图 → 404。这里只用一次数据集目录树做校验，
+// 树里的图片集合与任务条目一一对应（同 split 同文件名唯一时即判定为同一张）。
+// 目录树存在截断（单目录超 300）时整段跳过，绝不用不完整的树去裁任务条目。
+// 改类别后的「旧路径 → 新路径」台账（按 taskId 存 localStorage）。
+// 任务快照不会随移动自动改写，同名冲突时后端还会改名（甲/101.jpg → 乙_101.jpg），
+// 只靠目录树按文件名反查会撞到目标目录里本来就存在的同名文件，所以把响应里的
+// from/to 记下来，刷新后先按这份台账精确还原，再用目录树兜底。
+const CLS_MOVE_MAP_KEY = 'annotate_classify_move_map'
+const clsReadMoveMap = (taskId: string): Record<string, string> => {
+  try {
+    const all = JSON.parse(localStorage.getItem(CLS_MOVE_MAP_KEY) || '{}')
+    const one = all?.[taskId]
+    return one && typeof one === 'object' ? one : {}
+  } catch { return {} }
+}
+const clsRememberMove = (taskId: string, from: string, to: string) => {
+  if (!taskId || !from || !to || from === to) return
+  try {
+    const all = JSON.parse(localStorage.getItem(CLS_MOVE_MAP_KEY) || '{}')
+    const one = all[taskId] && typeof all[taskId] === 'object' ? all[taskId] : {}
+    one[from] = to
+    // 只保留最近 500 条，避免长期使用撑爆 localStorage
+    const keys = Object.keys(one)
+    if (keys.length > 500) for (const k of keys.slice(0, keys.length - 500)) delete one[k]
+    all[taskId] = one
+    localStorage.setItem(CLS_MOVE_MAP_KEY, JSON.stringify(all))
+  } catch { /* localStorage 不可用就只靠目录树兜底 */ }
+}
+
+const clsHealClassifyItems = async (dsId: string, list: any[]) => {
+  if (!dsId || !list.some((it: any) => !!it?.class_name)) return list
+  // 先按台账精确还原（含后端改名的条目），再拉目录树兜底
+  const moves = clsReadMoveMap(currentTask.value || '')
+  const mapped = list.map((it: any) => {
+    if (!it?.class_name) return it
+    const np = moves[String(it.image_path || '')]
+    if (!np) return it
+    const parts = String(np).split('/')
+    return { ...it, image_id: np, image_path: np, class_name: parts.length >= 3 ? parts[1] : it.class_name }
+  })
+  try {
+    const tree: any = await getDatasetTree(dsId)
+    const root = tree?.tree
+    const map = new Map<string, string>()
+    let truncated = false
+    for (const splitNode of root?.children || []) {
+      if (splitNode?.type !== 'dir' || !['train', 'val', 'test'].includes(splitNode.name)) continue
+      for (const classNode of splitNode.children || []) {
+        if (classNode?.type !== 'dir') continue
+        if (classNode.truncated) truncated = true
+        for (const f of classNode.children || []) {
+          if (f?.type === 'file') map.set(`${splitNode.name}/${classNode.name}/${f.name}`, classNode.name)
+        }
+      }
+    }
+    if (truncated || !map.size) return mapped
+    // 同 split 同文件名 → 候选路径（改类别只换目录，不改文件名；后端改名会带类别前缀）
+    const byName = new Map<string, Array<[string, string]>>()
+    for (const [p, c] of map) {
+      const parts = p.split('/')
+      const key = `${parts[0]}/${parts[parts.length - 1]}`
+      const arr = byName.get(key) || []
+      arr.push([p, c])
+      byName.set(key, arr)
+    }
+    const healed: any[] = []
+    for (const it of mapped) {
+      if (!it?.class_name) { healed.push(it); continue }
+      const p = String(it.image_path || '')
+      if (map.has(p)) { healed.push({ ...it, class_name: map.get(p) }); continue }
+      const parts = p.split('/')
+      const cands = byName.get(`${parts[0]}/${parts[parts.length - 1]}`) || []
+      if (cands.length === 1) {
+        const [np, nc] = cands[0]
+        healed.push({ ...it, image_id: np, image_path: np, class_name: nc })
+      }
+      // 磁盘上已不存在且无法唯一对应 → 丢弃，避免把必然 404 的条目留在列表里
+    }
+    return healed
+  } catch {
+    // 目录树拉不到就保持台账还原后的结果，不影响渲染
+    return mapped
+  }
+}
+
+// 改类别：调 /classify/reclassify 移动文件。成功后**必须重拉任务详情**：
+// 文件已被移走，任务里存的 image_path 全部过期，不刷新下一张就是 404。
+const clsOnChangeClass = async (ev: Event) => {
+  const sel = ev.target as HTMLSelectElement
+  const toClass = String(sel?.value || '')
+  const fromClass = clsActiveClass.value
+  const item = clsActiveItem.value
+  if (!item || !fromClass || toClass === fromClass || clsSealed.value || clsMoving.value) {
+    clsSyncSelect()
+    return
+  }
+  const fromIdx = clsActiveIndex.value
+  const split = clsSplit.value
+  const fromName = clsFileOf(item)
+  const oldPath0 = `${split}/${fromClass}/${fromName}`
+  clsMoving.value = true
+  let newPath0 = ''
+  try {
+    const res: any = await reclassifyClassifyImage(clsDatasetId.value, {
+      split,
+      from_class: fromClass,
+      filename: fromName,
+      to_class: toClass,
+    })
+    // 后端同名冲突会自动改名，以返回的 to 为准
+    const toName = String(res?.to || '').split('/').pop() || fromName
+    newPath0 = String(res?.to || `${split}/${toClass}/${toName}`)
+    const renamed = toName !== fromName
+    // 记台账：刷新后据此把这条任务快照里的旧路径改到新路径（含同名改名的真实新名字）
+    clsRememberMove(currentTask.value || '', oldPath0, newPath0)
+    // 刷新前先摘掉当前图：否则旧路径（已被移走）会在 items 刷新的空档里再被请求一次 → 404
+    clsActiveId.value = ''
+    // 重新拉一次任务详情：文件已不在原位，items 里的路径对这张图已经过期
+    await loadTaskItems()
+    // task.json 快照不会随磁盘移动自动改写（get_task_items 直接读快照），
+    // 这里按 reclassify 返回的 from/to 把这一条的路径就地修正，否则这张图会一直 404。
+    const oldPath = String(res?.from || `${split}/${fromClass}/${fromName}`)
+    const newPath = String(res?.to || `${split}/${toClass}/${toName}`)
+    const movedIdx = items.value.findIndex((it: any) => it.image_path === oldPath || it.image_id === oldPath)
+    if (movedIdx >= 0) {
+      items.value[movedIdx] = {
+        ...items.value[movedIdx],
+        image_id: newPath,
+        image_path: newPath,
+        class_name: toClass,
+      }
+    }
+    // 刷新后 val 可能已不存在（被移空），退回可用 split
+    if (!clsSplits.value.includes(split)) clsSplit.value = clsSplits.value[0] || 'train'
+    const rest = items.value.filter((it: any) => it?.class_name === fromClass && clsItemSplit(it) === split)
+    if (rest.length) {
+      // 停在原类别，落到原下标：被移走那张后面的图顶上来（已是最后一张则退到前一张）
+      clsPickedClass.value = fromClass
+      clsActiveId.value = rest[Math.min(fromIdx, rest.length - 1)]?.image_id || ''
+      clsShowMoveTip(
+        `已把「${fromName}」改到「${toClass}」` +
+        (renamed ? `；目标类别已有同名文件，已改名为「${toName}」（原「${fromName}」→ 现「${toName}」）` : '') +
+        `。${toClass} 现有 ${Number.isFinite(Number(res?.class_counts?.[toClass])) ? Number(res.class_counts[toClass]) : clsCountIn(split, toClass)} 张`
+      )
+    } else {
+      // 原类别被清空：才切到目标类别，并选中刚移过去那张
+      clsPickedClass.value = toClass
+      const moved = items.value.find((it: any) =>
+        it?.class_name === toClass && clsItemSplit(it) === split && clsFileOf(it) === toName)
+      clsActiveId.value = moved?.image_id || ''
+      clsShowMoveTip(
+        `已把「${fromName}」改到「${toClass}」` +
+        (renamed ? `；目标类别已有同名文件，已改名为「${toName}」（原「${fromName}」→ 现「${toName}」）` : '') +
+        `。「${fromClass}」已清空，已切到「${toClass}」`
+      )
+    }
+  } catch (e: any) {
+    if (!e?.__toastShown) {
+      showToast('改类别失败：' + String(e?.response?.data?.detail || e?.message || '未知错误'), 'error', 4500)
+    }
+    // 失败时磁盘没变，但可能和目标类别目录不同步 → 仍重拉一次，保证看到磁盘真值
+    try { await loadTaskItems() } catch { /* 忽略：下面 syncSelect 兜底 */ }
+  } finally {
+    clsMoving.value = false
+    clsSyncSelect()
+  }
+}
 
 onUnmounted(() => {
   unbindWindowListeners()
@@ -7333,5 +7819,134 @@ button.shape-note:hover {
   display: flex;
   gap: 0.6rem;
   margin-top: 0.8rem;
+}
+
+/* ============================================================
+   分类任务作业区 —— 全部 cls- 前缀，只服务 task === 'classify' 的三栏布局
+   （左类别索引 / 中大图 / 右改类别），不影响上面任何已有规则
+   ============================================================ */
+.cls-split-tabs {
+  display: inline-flex;
+  border: 1px solid #d9e1ea;
+  border-radius: 8px;
+  overflow: hidden;
+  margin-bottom: 0.5rem;
+}
+.cls-split-tab {
+  border: 0;
+  background: #fff;
+  color: #4a5a6a;
+  padding: 0.35rem 0.7rem;
+  font-size: 0.8rem;
+  cursor: pointer;
+  border-radius: 0;
+  width: auto;
+  margin: 0;
+}
+.cls-split-tab:hover { background: #f2f6fb; }
+.cls-split-tab.on { background: #2c6ec5; color: #fff; font-weight: 600; }
+.cls-tag {
+  font-size: 0.72rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  background: #eaf3ff;
+  color: #2c6ec5;
+  border: 1px solid #cfe2fb;
+  font-weight: 400;
+  vertical-align: middle;
+}
+.cls-sealed {
+  font-size: 0.72rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  background: #f4f6f8;
+  color: #6b7a88;
+  border: 1px solid #dde2e8;
+  font-weight: 400;
+  vertical-align: middle;
+}
+.cls-pos { font-size: 0.78rem; color: #8a97a3; margin-left: auto; }
+.cls-list { list-style: none; margin: 0.6rem 0 0; padding: 0; max-height: 62vh; overflow: auto; }
+.cls-item {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.88rem;
+  color: #37424d;
+}
+.cls-item:hover { background: #f2f6fb; }
+.cls-item.on { background: #eaf3ff; color: #2c6ec5; font-weight: 600; }
+.cls-name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cls-num { font-size: 0.78rem; color: #7f8c8d; }
+.cls-item.on .cls-num { color: #2c6ec5; }
+.cls-foot { margin: 0.5rem 0 0; font-size: 0.75rem; color: #8a97a3; line-height: 1.5; }
+.cls-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 46vh;
+  background: #1f2429;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.cls-big { max-width: 100%; max-height: 60vh; object-fit: contain; }
+.cls-broken { color: #dfe6ec; text-align: center; font-size: 0.85rem; padding: 1rem; word-break: break-all; }
+.cls-broken .cls-dim, .cls-dim { color: #9aa7b2; font-size: 0.78rem; margin-top: 0.3rem; }
+.cls-thumbs { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.75rem; max-height: 26vh; overflow: auto; }
+.cls-thumb {
+  width: 96px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background: #f4f6f8;
+  cursor: pointer;
+  overflow: hidden;
+  width: 96px;
+}
+.cls-thumb img { display: block; width: 100%; height: 66px; object-fit: cover; }
+.cls-thumb-name {
+  display: block;
+  font-size: 0.66rem;
+  color: #5b6873;
+  padding: 0.15rem 0.25rem 0.25rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: #fff;
+}
+.cls-thumb.on { border-color: #2c6ec5; }
+.cls-thumb.on .cls-thumb-name { color: #2c6ec5; font-weight: 600; }
+.cls-block { padding: 0.2rem 0.1rem 0; }
+.cls-row { display: flex; align-items: baseline; gap: 0.35rem; font-size: 0.82rem; color: #37424d; margin-bottom: 0.5rem; }
+.cls-label { color: #8a97a3; flex: 0 0 auto; }
+.cls-path { word-break: break-all; font-family: ui-monospace, Consolas, monospace; font-size: 0.76rem; }
+.cls-select { width: auto; min-width: 110px; padding: 0.3rem 0.5rem; font-size: 0.84rem; border: 1px solid #d9e1ea; border-radius: 6px; background: #fff; }
+.cls-select:disabled { background: #f4f6f8; color: #95a5a6; cursor: not-allowed; }
+.cls-move-tip {
+  margin: 0.45rem 0 0;
+  padding: 0.35rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: #155724;
+  background: #d4edda;
+  border: 1px solid #c3e6cb;
+}
+.cls-lock-tip {
+  margin: 0.4rem 0 0;
+  font-size: 0.78rem;
+  color: #8a5a00;
+  background: #fff8e6;
+  border: 1px solid #f0d9a2;
+  border-radius: 6px;
+  padding: 0.35rem 0.55rem;
+}
+.cls-hint { margin: 0.6rem 0 0; font-size: 0.75rem; line-height: 1.5; color: #8a97a3; }
+.cls-classes-note { display: block; margin-top: 0.25rem; font-size: 0.78rem; color: #8a5a00; }
+@media (max-width: 900px) {
+  .cls-workspace { flex-direction: column; }
 }
 </style>

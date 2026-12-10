@@ -2186,7 +2186,7 @@ onActivated(() => {
   color: #1e7e4a;
   border: 1px solid #9ed4b4;
 }
-/* 分类数据集标识（类别来自文件夹名；标注方式=看图改类别，走 AnnotateClassify 页） */
+/* 分类数据集标识（类别来自文件夹名；标注走标注页的创建任务 → 逐张审阅，改类别即移动文件夹） */
 .badge-classify {
   background: #e3edfb;
   color: #1f4e8c;
