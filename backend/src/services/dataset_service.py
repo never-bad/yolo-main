@@ -2421,6 +2421,153 @@ class DatasetService:
         logger.info(f"classify reclassify {dataset_dir.name}: {src_rel} -> {dst_rel}")
         return {"ok": True, "from": src_rel, "to": dst_rel, "class_counts": counts}
 
+    # ---- 分类数据集：删除单张图片（按完整相对路径精确定位，批次1 / K10 §3.A-4）----
+
+    async def delete_classify_image(self, dataset_id: str, image_path: str) -> dict:
+        """删除分类数据集里的一张图片（分类专属新增接口，检测删图链一字不动）。
+
+        与检测 delete_image 刻意分开、不共用：
+        - 分类的 image_id 是完整相对路径（split/类别/文件名，如 train/三角/x.jpg），
+          按三要素精确定位，不按 stem 探测（跨类别同名图不会误删）；
+        - split 支持 train/val/test，跟实际目录结构走，不硬编码只扫 train；
+        - 删后按目录实时重算 class_counts（_classify_class_counts，reclassify 同款），
+          image_count 同步减一；所有关联标注任务的 items 移除该 image_id；影子库收口。
+        闸门与检测删图同口径：未 prepare / 已封板 / 已入桶（含部分入桶）一律拒绝。
+        找不到文件抛 FileNotFoundError（路由层转 404），其余业务错误 ValueError（400 中文）。
+        """
+        if not dataset_id or any(c in dataset_id for c in ("/", "\\", "..")):
+            raise ValueError("数据集 id 非法")
+        dataset_dir = self.datasets_dir / dataset_id
+        meta_path = dataset_dir / "meta.json"
+        if not await asyncio.to_thread(lambda: meta_path.exists()):
+            raise ValueError(f"数据集不存在：{dataset_id}")
+        meta = await asyncio.to_thread(load_json, meta_path)
+        _ensure_stage_fields(meta)
+
+        if not _dataset_is_classify(dataset_dir, meta):
+            raise ValueError(
+                "该接口只服务分类（classify）数据集：分类图片按 split/类别/文件名 定位删除。"
+                "检测/分割/OBB 请使用原有删除接口。"
+            )
+        if meta.get("status") != "prepared":
+            raise ValueError("数据集尚未准备（prepare），无法删除图片")
+        if meta.get("sealed_at") or meta.get("stage") == STAGE_SEALED:
+            raise ValueError("数据集已封板（只读），无法删除图片")
+        if meta.get("bucket_archived"):
+            raise ValueError("数据集已归档入桶，无法删除图片")
+        if int(meta.get("bucket_pending") or 0) + int(meta.get("bucket_sealed") or 0) > 0:
+            raise ValueError("数据集已部分入桶，无法删除图片（需先解除归档）")
+
+        # 路径解析：统一分隔符后按「split/类别/文件名」三要素校验，任何一段都不得穿越
+        rel = str(image_path or "").strip().replace("\\", "/")
+        parts = rel.split("/") if rel else []
+        if len(parts) != 3:
+            raise ValueError(
+                "image_path 必须是完整相对路径：split/类别/文件名（如 train/三角/x.jpg）"
+            )
+        split, cls, filename = parts
+
+        def _bad_seg(s: str) -> bool:
+            return (not s or s in (".", "..") or s.startswith(".")
+                    or s.lower() == "__macosx")
+
+        if any(_bad_seg(p) for p in parts) or any(".." in p for p in parts):
+            raise ValueError("image_path 非法：不允许路径穿越（..）或隐藏目录/文件")
+        if split not in ("train", "val", "test"):
+            raise ValueError("split 仅支持 train、val 或 test")
+        if cls.lower() in _CLASSIFY_RESERVED_DIRS:
+            raise ValueError(f"类别目录非法：{cls} 是数据集的保留目录名")
+        if Path(filename).suffix.lower() not in IMG_SUFFIX:
+            raise ValueError("文件名非法：必须是图片文件（jpg/jpeg/png/bmp/webp）")
+
+        target = dataset_dir / split / cls / filename
+        # 双保险：解析后的绝对路径必须仍在数据集目录内（防符号链接等穿越）
+        try:
+            target.resolve().relative_to(dataset_dir.resolve())
+        except ValueError:
+            raise ValueError("image_path 非法：解析后超出数据集目录")
+
+        def _sync():
+            if not target.is_file():
+                raise FileNotFoundError(f"图片不存在：{rel}（数据集 {dataset_id}）")
+            target.unlink()
+            if target.exists():
+                raise ValueError(f"删除失败：文件仍然存在 {rel}")
+            # class_counts 一律按目录实时重算（与 reclassify 同款，不手写 ±1 的类别账）
+            counts = self._classify_class_counts(dataset_dir)
+            meta["class_counts"] = counts
+            meta.pop("class_counts_stale", None)
+            meta["image_count"] = max(0, int(meta.get("image_count") or 0) - 1)
+            save_json_atomic(meta_path, meta)
+            return counts
+
+        counts = await asyncio.to_thread(_sync)
+        logger.info(
+            f"classify delete_image {dataset_id}: {rel} removed, "
+            f"image_count={meta['image_count']} counts={counts}"
+        )
+
+        # 所有关联标注任务的 items 移除该 image_id（分类 image_id 即完整相对路径，精确匹配）
+        tasks_updated, items_removed = await asyncio.to_thread(
+            self._remove_image_from_dataset_tasks, dataset_id, rel
+        )
+
+        # 影子库收口（reclassify / 检测删图链尾同款）：失败不影响磁盘真值
+        try:
+            from src.db import shadow
+            await shadow.sync_dataset(dataset_id)
+            tids = set(tasks_updated)
+            if meta.get("annotation_task_id"):
+                tids.add(meta["annotation_task_id"])
+            for tid in tids:
+                await shadow.remove_task_item(tid, rel)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"classify delete_image {dataset_id}: 影子库同步失败（不影响结果）：{e}")
+
+        return {
+            "deleted": True,
+            "image_id": rel,
+            "image_path": rel,
+            "image_count": int(meta["image_count"]),
+            "class_counts": counts,
+            "tasks_updated": tasks_updated,
+            "items_removed": items_removed,
+        }
+
+    def _remove_image_from_dataset_tasks(self, dataset_id: str, image_id: str):
+        """把某数据集所有关联标注任务 task.json 里该 image_id 的 item 移除（同步，线程中调用）。
+
+        复用 annotation_service.delete_image 的过滤口径（按 image_id 精确匹配），
+        但遍历该数据集的全部任务而非单个任务。单个任务读写失败只记日志不中断
+        （图片已删，任务列表残留可由后续自愈/重建任务修复，不能因此让接口报失败）。
+        返回 (更新的 task_id 列表, 移除的 item 总数)。
+        """
+        tasks_updated, items_removed = [], 0
+        root = settings.ANNOTATIONS_DIR
+        if not root.is_dir():
+            return tasks_updated, items_removed
+        for task_dir in root.iterdir():
+            task_file = task_dir / "task.json"
+            if not task_dir.is_dir() or not task_file.is_file():
+                continue
+            try:
+                tmeta = load_json(task_file)
+                if (tmeta.get("dataset_id") or "") != dataset_id:
+                    continue
+                items = tmeta.get("items") or []
+                kept = [it for it in items if it.get("image_id") != image_id]
+                if len(kept) == len(items):
+                    continue
+                tmeta["items"] = kept
+                save_json_atomic(task_file, tmeta)
+                tasks_updated.append(tmeta.get("task_id") or task_dir.name)
+                items_removed += len(items) - len(kept)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"classify delete_image: 任务 {task_dir.name} items 清理失败（不影响删除结果）：{e}"
+                )
+        return tasks_updated, items_removed
+
     def _is_standard_structure(self, root_dir: Path) -> bool:
         """判断数据集是否已是标准结构（images/{train,val,test} 至少一个划分非空）
 

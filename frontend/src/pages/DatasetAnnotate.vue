@@ -774,6 +774,14 @@
           <span class="cls-pos">第 {{ clsActiveItem ? clsActiveIndex + 1 : 0 }} / {{ clsActiveImages.length }} 张</span>
         </div>
         <div class="cls-stage">
+          <!-- 批次1：鼠标翻图键（形态照检测通用翻图键），到头禁用；与 A/D 键同一套 clsStep 逻辑 -->
+          <button
+            type="button"
+            class="img-nav-btn prev cls-nav-prev"
+            :disabled="!clsActiveItem || clsActiveIndex <= 0 || clsMoving"
+            title="上一张（← / A）"
+            @click.stop="clsStep(-1)"
+          >‹</button>
           <template v-if="clsActiveItem">
             <img
               v-if="!clsImgBroken"
@@ -789,17 +797,41 @@
             </div>
           </template>
           <div v-else class="empty-state">当前类别下没有图片</div>
-        </div>
-        <div class="cls-thumbs">
           <button
-            v-for="(it, i) in clsActiveImages"
+            type="button"
+            class="img-nav-btn next cls-nav-next"
+            :disabled="!clsActiveItem || clsActiveIndex >= clsActiveImages.length - 1 || clsMoving"
+            title="下一张（→ / D）"
+            @click.stop="clsStep(1)"
+          >›</button>
+        </div>
+        <!-- 批次1（Q11a+b）：缩略图工具行——范围（本类别/全部类别）＋尺寸档（小/中/大，默认小=原尺寸） -->
+        <div class="cls-thumb-toolbar">
+          <div class="cls-scope-seg">
+            <button type="button" :class="['cls-seg-btn', { on: clsThumbScope === 'class' }]" title="只看当前类别的图" @click="clsThumbScope = 'class'">本类别</button>
+            <button type="button" :class="['cls-seg-btn', { on: clsThumbScope === 'all' }]" title="看全部类别：角标标类别，异类图角标变色，一眼扫出错放的图" @click="clsThumbScope = 'all'">全部类别</button>
+          </div>
+          <div class="cls-size-seg">
+            <button type="button" :class="['cls-seg-btn', { on: clsThumbSize === 'sm' }]" title="小缩略图（默认）" @click="clsThumbSize = 'sm'">小</button>
+            <button type="button" :class="['cls-seg-btn', { on: clsThumbSize === 'md' }]" title="中缩略图" @click="clsThumbSize = 'md'">中</button>
+            <button type="button" :class="['cls-seg-btn', { on: clsThumbSize === 'lg' }]" title="大缩略图" @click="clsThumbSize = 'lg'">大</button>
+          </div>
+        </div>
+        <div :class="['cls-thumbs', 'sz-' + clsThumbSize]">
+          <button
+            v-for="(it, i) in clsThumbList"
             :key="it.image_id"
             type="button"
-            :class="['cls-thumb', { on: i === clsActiveIndex }]"
+            :class="['cls-thumb', { on: clsThumbScope === 'class' ? i === clsActiveIndex : it.image_id === clsActiveId }]"
             :title="it.image_id"
-            @click="clsSelectItem(it.image_id)"
+            @click="clsOnThumbClick(it)"
           >
             <img :src="clsImgUrl(it.image_path)" :alt="it.image_id" loading="lazy" />
+            <span
+              class="cls-thumb-badge"
+              :class="{ foreign: clsThumbScope === 'all' && it.class_name !== clsActiveClass }"
+              :style="{ background: clsThumbScope === 'all' ? clsBadgeColor(it.class_name) : clsBadgeColor(clsActiveClass) }"
+            >{{ it.class_name }}</span>
             <span class="cls-thumb-name">{{ clsFileOf(it) }}</span>
           </button>
         </div>
@@ -841,6 +873,44 @@
         <p v-else class="cls-hint">
           该数据集已封板：可以照常翻图、查看类别与张数，类别下拉已锁定，不可修改类别。
         </p>
+        <!-- 批次1：通用键（保存=只读体检 / 导出zip / 删除图片）。模型设置键本批不摆（随批次4a）。 -->
+        <div class="cls-actions">
+          <div class="cls-actions-row">
+            <button
+              type="button"
+              class="secondary cls-save-btn"
+              :disabled="clsSaving || !clsActiveItem"
+              title="只读核对当前划分与磁盘一致（不写盘）。分类改类别是即时落盘的，任何时刻划分都已保存"
+              @click="clsSaveCheck"
+            >{{ clsSaving ? '核对中…' : '保存' }}</button>
+            <button
+              type="button"
+              class="secondary cls-export-btn"
+              :disabled="clsExporting"
+              title="下载分类数据集 zip（含当前划分），与数据集页「导出（标注后）」同一产物"
+              @click="clsExportZip"
+            >{{ clsExporting ? '导出中…' : '导出' }}</button>
+          </div>
+          <button
+            type="button"
+            class="danger cls-delete-btn"
+            :disabled="clsSealed || clsDeleting || clsMoving || !clsActiveItem"
+            :title="clsSealed ? '数据集已封板（只读），无法删除图片' : '删除当前图片（X 键同款，删除前弹确认；删除后不可恢复）'"
+            @click="clsRequestDelete"
+          >{{ clsDeleting ? '删除中…' : '删除图片' }}</button>
+          <!-- 保存反馈常驻（非10秒即逝）：✓已核对+时间戳；发现不一致明示差异并给刷新入口 -->
+          <div v-if="clsSaveState" :class="['cls-save-status', clsSaveState.kind]">
+            <template v-if="clsSaveState.kind === 'ok'">
+              ✓ {{ clsSaveState.text }}
+              <span class="cls-save-time">{{ clsSaveState.time }}</span>
+            </template>
+            <template v-else>
+              ⚠ {{ clsSaveState.text }}
+              <span class="cls-save-time">{{ clsSaveState.time }}</span>
+              <button type="button" class="secondary small cls-save-refresh" :disabled="clsSaving" @click="clsRefreshItems">刷新列表</button>
+            </template>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -1057,8 +1127,8 @@ import type { BBox } from '@/api/annotations'
 import { createAnnotationTask, findAnnotationTask, getTaskItems, getImageAnnotation, saveAnnotation as saveAnn, exportAnnotations, exportReviewedZip, clearAiAnnotations, clearAllAnnotations, cleanTaskOverlaps, cleanAuditMeta, importYoloLabels, deleteTaskImage } from '@/api/annotations'
 import { autoLabelImage, interactiveLabelImage, pointLabelImage, erasePolygonRegion, startBatchLabel, getBatchProgress, stopBatchLabel, auditBatchStart, listAuditClassify, dupScanStart, getDupScanStatus, stopDupScan, getSamConfig, updateSamConfig, getSamModels, getSamTrainedVersions, auditImage, listAuditIssues } from '@/api/sam'
 import { listDatasets, approveDatasetReview } from '@/api/datasets'
-// 分类作业区：改类别 = 调后端把文件移到目标类别文件夹（只此一个新增接口）
-import { reclassifyClassifyImage, getDatasetTree } from '@/api/datasets'
+// 分类作业区：改类别 = 调后端把文件移到目标类别文件夹；批次1 新增分类删除接口 + 导出 zip（数据集页同款）
+import { reclassifyClassifyImage, getDatasetTree, deleteClassifyImage, exportAnnotatedDataset } from '@/api/datasets'
 import { showConfirm, showPrompt, showAlert } from '@/composables/useDialog'
 import { downloadFile } from '@/utils/download'
 import { showToast } from '@/utils/toast'
@@ -5743,7 +5813,9 @@ const handleKeydown = (e: KeyboardEvent) => {
     case 'x':
     case 'X':
       // 快捷键 X：直接删除当前图片（不弹确认；批量标注中也可删）
+      // 批次1：分类下 X 接分类删除逻辑（弹确认→新接口），不再空转/误发检测 DELETE
       e.preventDefault()
+      if (clsMode) { clsRequestDelete(); break }
       deleteCurrentImage()
       break
     case 'Delete':
@@ -5992,6 +6064,15 @@ const clsImgBroken = ref(false)
 const clsMoveTip = ref('')
 const clsSelectEl = ref<HTMLSelectElement | null>(null)
 let clsMoveTipTimer: any = null
+// —— 批次1 通用键状态 ——
+const clsSaving = ref(false)        // 保存=只读体检进行中
+const clsExporting = ref(false)     // 导出 zip 下载中
+const clsDeleting = ref(false)      // 删除请求进行中
+// 保存反馈常驻（不设超时清除；换任务才重置）：kind=ok「已核对」/ diff「不一致」
+const clsSaveState = ref<{ kind: 'ok' | 'diff'; text: string; time: string } | null>(null)
+// 缩略图：范围（本类别/全部类别）＋尺寸档（默认小=与原尺寸一致）
+const clsThumbScope = ref<'class' | 'all'>('class')
+const clsThumbSize = ref<'sm' | 'md' | 'lg'>('sm')
 
 // 任务所属数据集：taskDatasetId 在 items 回填后才可用，建任务瞬间用表单值兜底
 const clsDatasetId = computed(() => taskDatasetId.value || newTask.value.datasetId || '')
@@ -6047,6 +6128,26 @@ const clsActiveIndex = computed(() => {
 })
 const clsActiveItem = computed(() => clsActiveImages.value[clsActiveIndex.value] || null)
 
+// —— 批次1 缩略图小改善（Q11 a+b）——
+// 缩略图列表：本类别模式沿用原过滤；全部类别模式展示当前 split 全部图（角标标类别，异类变色）
+const clsThumbList = computed(() =>
+  clsThumbScope.value === 'all' ? clsSplitItems.value : clsActiveImages.value)
+// 类别角标颜色：复用平台类别色方案（assignClassColors 黄金角 HSL），按类别名哈希取固定色，
+// 不依赖类别排序/主题硬编码；同类别在任何视图下颜色恒定
+const clsBadgeColor = (name: string) => {
+  let h = 0
+  const s = String(name || '')
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
+  return assignClassColors(8)[h % 8]
+}
+// 点缩略图：本类别模式与原行为一致；全部类别模式点异类图自动切到该类别并选中该图
+const clsOnThumbClick = (it: any) => {
+  if (clsThumbScope.value === 'all' && it?.class_name && it.class_name !== clsActiveClass.value) {
+    clsPickedClass.value = it.class_name
+  }
+  clsSelectItem(it.image_id)
+}
+
 // 分类条目的 image_path 是相对数据集根的（train/甲/101.jpg），必须补 datasets/<id>/ 前缀；
 // 检测条目的 image_path 本身已含 datasets/<id>/，这里用正则兜底避免重复拼接。
 const clsImgUrl = (p: string) => {
@@ -6068,6 +6169,8 @@ watch(currentTask, () => {
   clsActiveId.value = ''
   clsMoveTip.value = ''
   clsImgBroken.value = false
+  clsSaveState.value = null
+  clsThumbScope.value = 'class'
 })
 
 const clsShowMoveTip = (text: string) => {
@@ -6097,6 +6200,144 @@ const clsSetSplit = (sp: 'train' | 'val') => {
 // 下拉框 DOM 值回滚：失败/原地不动时 activeClass 不变，Vue 不会重写 value
 const clsSyncSelect = () => {
   if (clsSelectEl.value) clsSelectEl.value.value = clsActiveClass.value
+}
+
+// ===================== 批次1 通用键 =====================
+const clsNowTime = () => new Date().toLocaleTimeString('zh-CN', { hour12: false })
+
+// 保存（Q5b 校验式只读体检）：GET 任务详情 + GET 目录树，核对 items 与磁盘归属一致。
+// 零写盘：不发任何 POST/PUT；反馈常驻（clsSaveState 不设超时），发现不一致给刷新入口。
+const clsSaveCheck = async () => {
+  if (clsSaving.value || !currentTask.value) return
+  clsSaving.value = true
+  try {
+    const dsId = clsDatasetId.value
+    const [detail, tree]: any[] = await Promise.all([getTaskItems(currentTask.value), getDatasetTree(dsId)])
+    // 磁盘真值集合：split/类别/文件名 → 类别（目录树口径，与 clsHealClassifyItems 相同）
+    const map = new Map<string, string>()
+    let truncated = false
+    for (const splitNode of tree?.tree?.children || []) {
+      if (splitNode?.type !== 'dir' || !['train', 'val', 'test'].includes(splitNode.name)) continue
+      for (const classNode of splitNode.children || []) {
+        if (classNode?.type !== 'dir') continue
+        if (classNode.truncated) truncated = true
+        for (const f of classNode.children || []) {
+          if (f?.type === 'file') map.set(`${splitNode.name}/${classNode.name}/${f.name}`, classNode.name)
+        }
+      }
+    }
+    const rawItems = (detail?.items || []).filter((it: any) => !!it?.class_name)
+    // 页面 items 是「台账+目录树」校正后的展示值：按 image_path 对照磁盘归属
+    const pageItems = items.value.filter((it: any) => !!it?.class_name)
+    const missing: string[] = []
+    const mismatched: string[] = []
+    for (const it of pageItems) {
+      const p = String(it.image_path || '')
+      if (!map.has(p)) { missing.push(p); continue }
+      if (map.get(p) !== it.class_name) mismatched.push(p)
+    }
+    const time = clsNowTime()
+    if (truncated) {
+      // 目录树被截断（单目录>300）：无法完整核对，如实说明，不装作核对通过
+      clsSaveState.value = { kind: 'diff', text: '目录树被截断（单目录超过 300 个文件），本次无法完整核对；页面张数按任务快照显示', time }
+    } else if (!missing.length && !mismatched.length) {
+      const nTrain = pageItems.filter((it: any) => clsItemSplit(it) === 'train').length
+      const nVal = pageItems.filter((it: any) => clsItemSplit(it) === 'val').length
+      const extra = map.size - rawItems.length
+      clsSaveState.value = {
+        kind: 'ok',
+        text: `已核对，当前划分已保存（改类别即时落盘）。train ${nTrain} / val ${nVal}，共 ${pageItems.length} 张与磁盘一致` +
+          (extra > 0 ? `；磁盘另有 ${extra} 张未入本任务（不影响保存）` : ''),
+        time,
+      }
+    } else {
+      const parts: string[] = []
+      if (missing.length) parts.push(`${missing.length} 张在磁盘上找不到（如 ${missing[0]}）`)
+      if (mismatched.length) parts.push(`${mismatched.length} 张类别与磁盘不一致（如 ${mismatched[0]}）`)
+      clsSaveState.value = { kind: 'diff', text: '发现不一致：' + parts.join('；') + '。点「刷新列表」按磁盘真值重建', time }
+    }
+  } catch (e: any) {
+    clsSaveState.value = { kind: 'diff', text: '核对失败：' + String(e?.response?.data?.detail || e?.message || '未知错误'), time: clsNowTime() }
+  } finally {
+    clsSaving.value = false
+  }
+}
+
+// 不一致时的刷新入口：重拉任务详情（内部走 clsHealClassifyItems 按磁盘校正），刷新后自动复核一次
+const clsRefreshItems = async () => {
+  await loadTaskItems()
+  await clsSaveCheck()
+}
+
+// 导出：调数据集页同款 GET /datasets/{id}/export/annotated 下载 zip，不新造产物
+const clsExportZip = async () => {
+  if (clsExporting.value) return
+  const dsId = clsDatasetId.value
+  if (!dsId) return
+  clsExporting.value = true
+  try {
+    const blob = await exportAnnotatedDataset(dsId)
+    downloadFile(blob, `${dsId}_annotated.zip`)
+    showToast('导出成功：已下载分类数据集 zip（含当前划分）', 'success', 3500)
+  } catch (e: any) {
+    // blob 响应下错误 detail 也是 Blob，尽量读出中文
+    let detail = e?.response?.data?.detail || e?.message || '未知错误'
+    const data = e?.response?.data
+    if (data instanceof Blob) {
+      try { detail = JSON.parse(await data.text())?.detail || detail } catch { /* 保留默认 */ }
+    }
+    showToast('导出失败：' + String(detail), 'error', 4500)
+  } finally {
+    clsExporting.value = false
+  }
+}
+
+// 删除图片（按钮与 X 键同一入口）：先弹确认（展示文件名），确认后调分类专属新接口。
+// 封板集按钮已禁用，这里再兜一道；成功后刷新 items/类别计数并选中下一张。
+const clsRequestDelete = async () => {
+  if (clsDeleting.value || clsMoving.value) return
+  const item = clsActiveItem.value
+  if (!item) return
+  if (clsSealed.value) {
+    showToast('数据集已封板（只读），无法删除图片', 'error', 3500)
+    return
+  }
+  const ok = await showConfirm(
+    `删除后不可恢复，确定删除这张图？\n\n文件：${clsFileOf(item)}\n路径：${item.image_path}`,
+    '删除图片'
+  )
+  if (!ok) return
+  clsDeleting.value = true
+  const fromClass = clsActiveClass.value
+  const split = clsSplit.value
+  const delIdx = clsActiveIndex.value
+  try {
+    const res = await deleteClassifyImage(clsDatasetId.value, { image_path: String(item.image_path || '') })
+    // 刷新 items（loadTaskItems 内部按磁盘目录树校正快照）；类别张数由 items 派生自动更新
+    await loadTaskItems()
+    // 选中下一张：原下标位置顶上来那张；删的是最后一张则退到前一张；类别清空则兜底第一类
+    const rest = items.value.filter((it: any) => it?.class_name === fromClass && clsItemSplit(it) === split)
+    if (rest.length) {
+      clsPickedClass.value = fromClass
+      clsActiveId.value = rest[Math.min(delIdx, rest.length - 1)]?.image_id || ''
+    } else {
+      clsPickedClass.value = ''
+      clsActiveId.value = ''
+    }
+    // 删除即时落盘：保存状态自动更新为「已保存」
+    clsSaveState.value = {
+      kind: 'ok',
+      text: `已删除「${clsFileOf(item)}」，划分已保存（共 ${Number(res?.image_count ?? items.value.length)} 张）`,
+      time: clsNowTime(),
+    }
+    showToast(`已删除「${clsFileOf(item)}」`, 'success', 3000)
+  } catch (e: any) {
+    if (!e?.__toastShown) {
+      showToast('删除失败：' + String(e?.response?.data?.detail || e?.message || '未知错误'), 'error', 5000)
+    }
+  } finally {
+    clsDeleting.value = false
+  }
 }
 
 
@@ -6257,6 +6498,8 @@ const clsOnChangeClass = async (ev: Event) => {
         `。「${fromClass}」已清空，已切到「${toClass}」`
       )
     }
+    // 批次1：改类别成功=即时落盘，保存状态自动更新为「已保存」（常驻）
+    clsSaveState.value = { kind: 'ok', text: `已把「${fromName}」改到「${toClass}」，划分已保存（即时落盘）`, time: clsNowTime() }
   } catch (e: any) {
     if (!e?.__toastShown) {
       showToast('改类别失败：' + String(e?.response?.data?.detail || e?.message || '未知错误'), 'error', 4500)
@@ -7891,11 +8134,26 @@ button.shape-note:hover {
   background: #1f2429;
   border-radius: 8px;
   overflow: hidden;
+  /* 批次1：翻图键复用 .img-nav-btn（absolute 定位），这里给定位上下文 */
+  position: relative;
 }
 .cls-big { max-width: 100%; max-height: 60vh; object-fit: contain; }
 .cls-broken { color: #dfe6ec; text-align: center; font-size: 0.85rem; padding: 1rem; word-break: break-all; }
 .cls-broken .cls-dim, .cls-dim { color: #9aa7b2; font-size: 0.78rem; margin-top: 0.3rem; }
-.cls-thumbs { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.75rem; max-height: 26vh; overflow: auto; }
+/* 批次1：缩略图工具行（范围切换 + 尺寸档） */
+.cls-thumb-toolbar { display: flex; align-items: center; justify-content: space-between; margin-top: 0.6rem; gap: 0.5rem; }
+.cls-scope-seg, .cls-size-seg { display: inline-flex; border: 1px solid #d9e1ea; border-radius: 6px; overflow: hidden; }
+.cls-seg-btn {
+  padding: 0.2rem 0.6rem;
+  border: none;
+  background: #fff;
+  color: #5b6873;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+.cls-seg-btn + .cls-seg-btn { border-left: 1px solid #d9e1ea; }
+.cls-seg-btn.on { background: #eaf3ff; color: #2c6ec5; font-weight: 600; }
+.cls-thumbs { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.5rem; max-height: 26vh; overflow: auto; }
 .cls-thumb {
   width: 96px;
   padding: 0;
@@ -7904,9 +8162,37 @@ button.shape-note:hover {
   background: #f4f6f8;
   cursor: pointer;
   overflow: hidden;
-  width: 96px;
+  position: relative; /* 类别角标定位上下文 */
 }
 .cls-thumb img { display: block; width: 100%; height: 66px; object-fit: cover; }
+/* 尺寸档：小=原尺寸（96×66）；中/大放大便于看清内容 */
+.cls-thumbs.sz-md .cls-thumb { width: 140px; }
+.cls-thumbs.sz-md .cls-thumb img { height: 96px; }
+.cls-thumbs.sz-lg .cls-thumb { width: 192px; }
+.cls-thumbs.sz-lg .cls-thumb img { height: 132px; }
+/* 类别角标：本色=当前类别；foreign=异类图（深色底白字加警示边，一眼扫出混入的异类） */
+.cls-thumb-badge {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  max-width: calc(100% - 6px);
+  padding: 0 0.3rem;
+  border-radius: 4px;
+  font-size: 0.64rem;
+  line-height: 1.35;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+.cls-thumb-badge.foreign {
+  color: #fff;
+  outline: 2px solid #e74c3c;
+  font-weight: 700;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+}
 .cls-thumb-name {
   display: block;
   font-size: 0.66rem;
@@ -7945,6 +8231,20 @@ button.shape-note:hover {
   padding: 0.35rem 0.55rem;
 }
 .cls-hint { margin: 0.6rem 0 0; font-size: 0.75rem; line-height: 1.5; color: #8a97a3; }
+/* 批次1：右栏底部通用键（保存/导出/删除）＋常驻保存状态 */
+.cls-actions { margin-top: 0.8rem; padding-top: 0.7rem; border-top: 1px solid #e4eaf0; display: flex; flex-direction: column; gap: 0.5rem; }
+.cls-actions-row { display: flex; gap: 0.5rem; }
+.cls-actions-row button { flex: 1 1 auto; }
+.cls-save-status {
+  padding: 0.35rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.76rem;
+  line-height: 1.5;
+}
+.cls-save-status.ok { color: #155724; background: #d4edda; border: 1px solid #c3e6cb; }
+.cls-save-status.diff { color: #8a5a00; background: #fff8e6; border: 1px solid #f0d9a2; }
+.cls-save-time { display: inline-block; margin-left: 0.3rem; color: inherit; opacity: 0.75; font-size: 0.7rem; }
+.cls-save-refresh { margin-left: 0.4rem; padding: 0.1rem 0.5rem; font-size: 0.72rem; }
 .cls-classes-note { display: block; margin-top: 0.25rem; font-size: 0.78rem; color: #8a5a00; }
 @media (max-width: 900px) {
   .cls-workspace { flex-direction: column; }

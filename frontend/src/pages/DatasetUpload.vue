@@ -272,7 +272,8 @@
                 v-if="dataset.status === 'prepared'"
                 @click="exportOriginal(dataset)" 
                 class="secondary"
-                :disabled="exportingDataset === dataset.dataset_id + '_original'"
+                :disabled="exportingDataset === dataset.dataset_id + '_original' || dataset.task === 'classify'"
+                :title="dataset.task === 'classify' ? '分类数据集请使用导出（标注后）' : ''"
               >
                 <span v-if="exportingDataset === dataset.dataset_id + '_original'" class="loading-spinner"></span>
                 {{ exportingDataset === dataset.dataset_id + '_original' ? '导出中...' : '导出（标注前）' }}

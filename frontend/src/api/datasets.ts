@@ -102,6 +102,27 @@ export const reclassifyClassifyImage = async (
   return data
 }
 
+/** 分类（classify）数据集删除单张图片（批次1，B1 接口契约）：
+ *  body 传完整相对路径 `split/类别/文件名`（train/val/test 跟实际目录结构走），不走含斜杠的路径参数。
+ *  后端闸门：未 prepare/已封板/入桶一律 400 中文 detail；文件不存在 404。检测 DELETE 路由不受影响。 */
+export interface DeleteClassifyImageResult {
+  deleted: boolean
+  image_id: string
+  image_path: string
+  image_count: number                     // 删后 meta 总张数
+  class_counts: Record<string, number>    // 删后按目录重算（train+val 合并口径，test 不计入）
+  tasks_updated: string[]                 // 实际移除 item 的关联任务 id
+  items_removed: number                   // 所有任务合计移除条数
+}
+
+export const deleteClassifyImage = async (
+  datasetId: string,
+  payload: { image_path: string }
+): Promise<DeleteClassifyImageResult> => {
+  const { data } = await api.post(`/datasets/${datasetId}/classify/delete-image`, payload)
+  return data
+}
+
 export const updateDataset = async (datasetId: string, request: UpdateDatasetRequest) => {
   const { data } = await api.put(`/datasets/${datasetId}`, request)
   return data

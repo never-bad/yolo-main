@@ -230,6 +230,35 @@ async def reclassify_classify_image(dataset_id: str, request: ReclassifyImageReq
     except HTTPException:
         raise
 
+class DeleteClassifyImageRequest(BaseModel):
+    """分类数据集删除单张图片请求（批次1 / K10 §3.A-4）。
+
+    image_id 是含斜杠的完整相对路径（train/三角/x.jpg），走路径参数会被 FastAPI
+    的斜杠匹配打散成 404，所以照 reclassify 的风格用 body 传参。
+    字段 Optional：缺字段/空值由服务层统一给中文 400（不用 pydantic 的 422 英文）。
+    """
+    image_path: Optional[str] = None  # 完整相对路径：split/类别/文件名（train|val|test）
+
+@router.post("/{dataset_id}/classify/delete-image")
+async def delete_classify_image(dataset_id: str, request: DeleteClassifyImageRequest):
+    """删除分类数据集里的一张图片（分类专属；检测 DELETE /annotations/... 路由不动）。
+
+    按完整相对路径精确定位（split+类别+文件名三要素），跨类别同名图不误删；
+    train/val/test 跟实际目录结构走。删后实时重算 class_counts 与 image_count，
+    所有关联标注任务 items 移除该图，影子库同步。
+    - 未 prepare / 已封板 / 已入桶：400 中文
+    - 非分类数据集 / 路径穿越（..）/ 路径格式非法：400 中文
+    - 文件不存在：404 中文
+    """
+    try:
+        return await dataset_service.delete_classify_image(dataset_id, request.image_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (DatasetValidationError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+
 @router.get("")
 async def list_datasets():
     """列出所有数据集"""
