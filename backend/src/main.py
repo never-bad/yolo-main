@@ -7,6 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from src.core.lifecycle import BG_LOOP_STATE
 from src.core.settings import settings, load_runtime_overrides
 from src.api.routes import datasets, annotations, train, logs, models, sam, sample_pool
+from src.api.routes import classify_audit  # 分类数据集大模型审核（批次4a 重建，2026-12-10）
 
 load_runtime_overrides()  # 应用 data/seal_threshold.json 等运行期在线配置
 
@@ -76,6 +77,7 @@ app.include_router(logs.router)
 app.include_router(models.router)
 app.include_router(sam.router)
 app.include_router(sample_pool.router)
+app.include_router(classify_audit.router)
 
 @app.get("/")
 async def root():
@@ -85,6 +87,8 @@ async def root():
 async def health():
     return {
         "status": "ok",
+        # 批次4a 特征标志：分类审核重建（6 教训修复版）已挂载；运行中的旧进程无此字段
+        "fixes": {"classify_audit_v2": True},
         "background_loops": {
             name: {k: v for k, v in state.items() if v is not None}
             for name, state in BG_LOOP_STATE.items()

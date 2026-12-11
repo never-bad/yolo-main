@@ -42,6 +42,20 @@ class ConfigRequest(BaseModel):
     qwen_verify_margin: Optional[float] = None  # 校验裁剪的四周外扩比例（默认 0.35）
     qwen_audit_draw_boxes: Optional[bool] = None  # L2 审核前把待审框画到发送副本上（带编号，默认开）
     qwen_audit_prompt_template: Optional[str] = None  # 千问 L2 审核系统提示词模板（留空用内置默认）
+    # ---- 分类数据集大模型审核（批次4a 重建；与检测框级审核完全独立的新增键，契约 §3 全表）----
+    qwen_classify_enabled: Optional[bool] = None
+    qwen_classify_prompt_template: Optional[str] = None
+    qwen_classify_verify_prompt_template: Optional[str] = None
+    qwen_classify_confidence_threshold: Optional[float] = None
+    qwen_classify_pause_failure_ratio: Optional[float] = None
+    qwen_classify_retention_days: Optional[int] = None
+    qwen_classify_backend: Optional[str] = None
+    qwen_classify_endpoint: Optional[str] = None
+    qwen_classify_model: Optional[str] = None
+    qwen_classify_api_key: Optional[str] = None
+    qwen_classify_timeout: Optional[int] = None
+    qwen_classify_mock: Optional[bool] = None
+    qwen_classify_mock_map: Optional[dict] = None
 
 
 class AutoLabelRequest(BaseModel):

@@ -112,6 +112,23 @@ DEFAULT_CONFIG = {
     # vLLM 排队延迟超过 qwen_timeout(90s) 就成批超时失败。全局闸门让后开的批次
     # 排队而不是叠加：总吞吐不变，单图延迟可控。A10 24G + 30B-A3B AWQ 建议 16。
     "qwen_audit_global_concurrency": 16,
+    # ---- 分类数据集大模型审核（批次4a 重建；与框级审核完全独立的键，契约 §3）----
+    # 分类提示词不能复用 qwen_audit_prompt_template（那是检测框口径：{dets_text}/box_id）。
+    "qwen_classify_enabled": False,          # 分类审核独立开关（用全局模型时仍受 qwen_enabled 约束，配独立端点可独立启用）
+    "qwen_classify_prompt_template": "",     # 第一轮归类模板，占位符 {candidate_text}
+    "qwen_classify_verify_prompt_template": "",  # 第二轮复核模板，占位符 {candidate_text} {given_class}
+    "qwen_classify_confidence_threshold": 0.75,  # 自动进改动清单的置信度门槛（两轮取较小值）
+    "qwen_classify_pause_failure_ratio": 0.1,    # 本轮失败比例超此值自动暂停
+    "qwen_classify_retention_days": 180,         # 报告/备份保留天数
+    # 独立模型/端点：留空则复用全局 qwen_backend/qwen_endpoint/qwen_model/qwen_api_key/qwen_timeout
+    "qwen_classify_backend": "",
+    "qwen_classify_endpoint": "",
+    "qwen_classify_model": "",
+    "qwen_classify_api_key": "",
+    "qwen_classify_timeout": None,
+    # 测试注入（本地联调用，绝不调用真实模型）：{image_id: {"class":..,"confidence":..,"verify_class":..,"error":..}}
+    "qwen_classify_mock": False,
+    "qwen_classify_mock_map": {},
 }
 class BatchTask:
     """内存中的批量预标注任务状态"""

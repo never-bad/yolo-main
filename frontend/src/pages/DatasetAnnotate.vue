@@ -771,8 +771,210 @@
         </h3>
         <div class="ai-toolbar">
           <span class="ai-classes-label">分类类别: {{ clsClassNames.length }}个</span>
+          <!-- 批次4a：大模型审核入口（页内展开，不跳页）；封板集禁用＋中文 title -->
+          <button
+            type="button"
+            class="toolbar-entry"
+            :disabled="clsSealed"
+            :title="clsSealed ? '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件' : '大模型挑出可能放错类别的图，逐张确认后才会改文件'"
+            @click="auditOpenPanel"
+          >大模型审核</button>
           <span class="cls-pos">第 {{ clsActiveItem ? clsActiveIndex + 1 : 0 }} / {{ clsActiveImages.length }} 张</span>
         </div>
+
+        <!-- 批次4a：分类大模型审核 · 页内三步面板（契约：分类审核_后端契约_20261210.md §2/§5；
+             交互照 分类审核_demo_减法版.html；确认是唯一写动作；关闭即重置，重开按 batch_id 恢复） -->
+        <section v-if="auditOpen" class="audit-panel" aria-label="页内审核面板">
+          <div class="audit-head">
+            <span class="audit-title">大模型审核 · 页内完成</span>
+            <!-- 教训②：复核方式按接口 verify_mode 实时映射，不写死；未知取值兜底显示原文 -->
+            <span v-if="auditVerifyMode" class="audit-verify-note" :title="'接口 verify_mode=' + auditVerifyMode">{{ auditVerifyText }}</span>
+            <button type="button" class="audit-close" title="关闭审核面板，继续翻图" @click="auditClosePanel">×</button>
+          </div>
+          <!-- 教训⑥：接口 mock=true 时面板顶部常驻横幅（范围/清单/结果/报告四步全在），文案用接口 mock_note -->
+          <div v-if="auditMock" class="audit-mock-banner" role="status">{{ auditMockNote || '模拟模式，未调用真实模型' }}</div>
+          <div class="audit-steps">
+            <span :class="['audit-step', { on: auditStage === 'scope' }]">① 选范围</span>
+            <span :class="['audit-step', { on: auditStage === 'list' }]">② 看清单</span>
+            <span :class="['audit-step', { on: auditStage === 'result' }]">③ 确认应用</span>
+            <span :class="['audit-step', { on: auditStage === 'report' }]">改动报告</span>
+          </div>
+
+          <div v-if="auditStage === 'scope'" class="panel-view">
+            <div class="narrow">
+              <div class="flow-title"><span class="step-no">①</span>选范围，开局</div>
+              <p v-if="auditError && auditScope" class="audit-error">{{ auditError }}</p>
+              <template v-if="auditScope">
+                <div class="split-seg">
+                  <label><input v-model="auditSplitTrain" type="checkbox" /> train（{{ auditSplitCount('train') }} 张）</label>
+                  <label><input v-model="auditSplitVal" type="checkbox" /> val（{{ auditSplitCount('val') }} 张）</label>
+                </div>
+                <div class="cat-list">
+                  <label v-for="(c, ci) in auditScopeClasses" :key="c" class="cat-row">
+                    <input v-model="auditCatChecked[c]" type="checkbox" />
+                    <span class="cat-color" :style="{ background: auditCatColor(ci) }"></span>{{ c }}
+                    <span class="cat-n">{{ auditCatCount(c) }} 张</span>
+                  </label>
+                </div>
+                <div class="scope-foot">
+                  <span class="scope-sum">已选 {{ auditSelectedClassCount }} 类 · 覆盖 {{ auditSelectedImageCount }} 张图</span>
+                  <button
+                    type="button"
+                    class="ai-btn audit-ai-btn"
+                    :disabled="auditBusy || auditScope.sealed || !auditScope.writable || auditSelectedImageCount === 0"
+                    :title="auditScope.sealed || !auditScope.writable ? '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件' : '提交后在后台完成 AI 归类与复核（' + auditVerifyText + '）'"
+                    @click="auditStart"
+                  >{{ auditBusy ? '提交中…' : '开始审核' }}</button>
+                </div>
+              </template>
+              <div v-else class="flow-sub">{{ auditScopeLoading ? '正在读取范围…' : (auditError || '范围数据未加载，关闭面板后重试') }}</div>
+              <p class="flow-sub" :title="(auditScope?.warnings || []).join('；') || undefined">备份 / 阈值 / 重试 / 报告生成均在后台完成；改前已自动备份，出问题可撤回。</p>
+            </div>
+          </div>
+
+          <div v-if="auditStage === 'list'" class="panel-view">
+            <div class="wide">
+              <div class="flow-title"><span class="step-no">②</span>看结论，定改动</div>
+              <div class="review-head">
+                <span class="done-text">已审 {{ auditDone }}/{{ auditTotal }}</span>
+                <span class="thin-bar"><i :style="{ width: (auditTotal ? Math.round(auditDone / auditTotal * 100) : 0) + '%' }"></i></span>
+              </div>
+              <p v-if="auditError" class="audit-error">{{ auditError }}</p>
+              <!-- paused/cancelled/error/interrupted：中文原因横幅＋续跑（resume 重跑无结果＋上轮失败，failed 归零重算） -->
+              <div v-if="auditResumable" class="audit-pause-banner">
+                <span>{{ auditPauseText }}</span>
+                <button type="button" class="ai-btn audit-ai-btn" :disabled="auditResuming" @click="auditResume">{{ auditResuming ? '续跑中…' : '继续审核（续跑）' }}</button>
+              </div>
+              <p class="backup-hint">改前已自动备份，出问题可撤回。</p>
+              <div class="table-wrap">
+                <table class="sug">
+                  <thead><tr>
+                    <th style="width:26%">图片</th><th>当前类别</th><th>建议类别</th><th>置信度</th><th style="width:9%">排除</th><th style="width:15%">改判</th>
+                  </tr></thead>
+                  <tbody>
+                    <tr v-for="row in auditMainRows" :key="row.image_id" :class="{ excluded: !!auditExcluded[row.image_id] }">
+                      <td>
+                        <div class="cell-img">
+                          <img :src="clsImgUrl(row.image_id)" :alt="row.image_id" loading="lazy" />
+                          <span class="fname">{{ row.filename }}</span>
+                        </div>
+                        <!-- 每行一句改动原因（模型 reason，异常行补 note） -->
+                        <div v-if="auditRowReason(row)" class="row-reason" :title="auditRowReason(row)">{{ auditRowReason(row) }}</div>
+                      </td>
+                      <td>{{ row.from_class }}</td>
+                      <td><span class="tag sug-tag">{{ auditEffective(row) || '—' }}</span></td>
+                      <td><span :class="['tag', 'conf-' + (row.confidence_level || '低')]">{{ row.confidence_level || '—' }}</span></td>
+                      <td class="ck"><input v-model="auditExcluded[row.image_id]" type="checkbox" /></td>
+                      <td class="sel">
+                        <select
+                          :value="auditEffective(row)"
+                          :disabled="!auditCandidateClasses.length"
+                          @change="auditSetOverride(row, ($event.target as HTMLSelectElement).value)"
+                        >
+                          <option v-if="!row.suggested_class" value="">—</option>
+                          <option v-for="c in auditCandidateClasses" :key="c" :value="c">{{ c }}</option>
+                        </select>
+                      </td>
+                    </tr>
+                    <tr v-if="!auditRows.length"><td colspan="6" class="audit-empty">正在生成建议清单…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <!-- 另 N 张需留意（低置信度/存疑/失败），默认折叠；行内仍可排除/改判人工纳入 -->
+              <details v-if="auditAttentionRows.length" class="attention-fold">
+                <summary>另 {{ auditAttentionRows.length }} 张需留意（低置信度 / 存疑 / 失败）</summary>
+                <div class="table-wrap attention-wrap">
+                  <table class="sug">
+                    <thead><tr>
+                      <th style="width:26%">图片</th><th>当前类别</th><th>建议类别</th><th>置信度</th><th style="width:9%">排除</th><th style="width:15%">改判</th>
+                    </tr></thead>
+                    <tbody>
+                      <tr v-for="row in auditAttentionRows" :key="row.image_id" :class="{ excluded: !!auditExcluded[row.image_id] }">
+                        <td>
+                          <div class="cell-img">
+                            <img :src="clsImgUrl(row.image_id)" :alt="row.image_id" loading="lazy" />
+                            <span class="fname">{{ row.filename }}</span>
+                            <span v-if="auditExcNote(row)" class="exc-mark" :title="auditExcNote(row)">!</span>
+                          </div>
+                          <div v-if="auditRowReason(row)" class="row-reason" :title="auditRowReason(row)">{{ auditRowReason(row) }}</div>
+                        </td>
+                        <td>{{ row.from_class }}</td>
+                        <td><span class="tag sug-tag">{{ auditEffective(row) || '—' }}</span></td>
+                        <td><span :class="['tag', 'conf-' + (row.confidence_level || '低')]">{{ row.confidence_level || '—' }}</span></td>
+                        <td class="ck"><input v-model="auditExcluded[row.image_id]" type="checkbox" /></td>
+                        <td class="sel">
+                          <select
+                            :value="auditEffective(row)"
+                            :disabled="!auditCandidateClasses.length"
+                            @change="auditSetOverride(row, ($event.target as HTMLSelectElement).value)"
+                          >
+                            <option v-if="!row.suggested_class" value="">—</option>
+                            <option v-for="c in auditCandidateClasses" :key="c" :value="c">{{ c }}</option>
+                          </select>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+              <div class="list-foot">
+                <span class="foot-note">点确认应用将改 {{ auditPendingCount }} 张</span>
+                <button
+                  type="button"
+                  class="ai-btn audit-ai-btn"
+                  :disabled="auditBusy || auditConfirming || auditRunning || auditPendingCount === 0"
+                  :title="auditRunning ? '后台审核未完成，跑完即可确认' : '确认后才会移动文件；改前自动备份，可撤回'"
+                  @click="auditConfirm"
+                >{{ auditConfirming ? '应用中…' : `确认应用（将改 ${auditPendingCount} 张）` }}</button>
+              </div>
+              <p class="flow-sub">带 <span class="exc-mark" title="异常已在后台自动处理，不阻断本次审核">!</span> 的行有异常，后台已重试 / 跳过并记录，悬停可看说明。</p>
+            </div>
+          </div>
+
+          <div v-if="auditStage === 'result'" class="panel-view">
+            <div class="narrow">
+              <div class="flow-title"><span class="step-no">③</span>确认应用</div>
+              <p v-if="auditError" class="audit-error">{{ auditError }}</p>
+              <div class="result-msg">{{ auditConfirming ? `正在应用改动…已改 ${auditStatus?.applied ?? 0}/${auditStatus?.apply_total ?? auditPendingCount} 张` : auditResultMsg }}</div>
+              <div class="result-actions">
+                <button type="button" class="danger" :disabled="auditUndone || auditBusy || auditConfirming" @click="auditUndo">{{ auditUndone ? '已撤回' : '撤回本次' }}</button>
+                <a href="#" @click.prevent="auditShowReport">查看改动报告 →</a>
+              </div>
+              <p class="result-note">备份、重试、分批与报告生成均由后台自动完成；改前已自动备份，出问题可撤回。</p>
+            </div>
+          </div>
+
+          <div v-if="auditStage === 'report'" class="panel-view">
+            <div class="wide">
+              <div class="flow-title">改动报告</div>
+              <p v-if="auditError" class="audit-error">{{ auditError }}</p>
+              <div class="table-wrap" style="max-height:none">
+                <table class="report-table">
+                  <thead><tr><th>图片</th><th>原类别</th><th>新类别</th><th>置信度</th><th>是否人工改判</th><th>结果</th></tr></thead>
+                  <tbody>
+                    <tr v-for="it in auditReportRows" :key="it.image_id">
+                      <td>{{ it.filename }}</td>
+                      <td>{{ it.from_class }}</td>
+                      <td>{{ it.to_class || '—' }}</td>
+                      <td>{{ it.confidence_level || '—' }}</td>
+                      <td>{{ it.human_edited ? '是' : '否' }}</td>
+                      <td :class="{ 'ok-text': it.result === 'moved' }">{{ auditResultText(it) }}</td>
+                    </tr>
+                    <tr v-if="!auditReportRows.length"><td colspan="6" class="audit-empty">报告加载中…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="flow-sub">未处理 {{ auditReport?.unprocessed?.length || 0 }} 张 · 后台已自动重试并跳过，详情不需占用主路径。</p>
+              <!-- 教训③：导出 CSV 默认只导改动行，脚注口径与后端 report.csv 一致 -->
+              <p class="flow-sub report-actions">
+                <a href="#" class="back-link" @click.prevent="auditStage = 'result'">← 返回结果</a>
+                <button type="button" class="audit-export-btn" :disabled="auditExporting || !clsAuditBatchId" @click="auditExportCsv">{{ auditExporting ? '导出中…' : '导出 CSV' }}</button>
+              </p>
+              <p class="flow-sub">CSV 由后端生成，仅含本批改动行（7 列：图片、原类别、新类别、置信度、是否人工改判、结果、说明），可按「结果」列筛选。</p>
+            </div>
+          </div>
+        </section>
+
         <div class="cls-stage">
           <!-- 批次1：鼠标翻图键（形态照检测通用翻图键），到头禁用；与 A/D 键同一套 clsStep 逻辑 -->
           <button
@@ -873,9 +1075,15 @@
         <p v-else class="cls-hint">
           该数据集已封板：可以照常翻图、查看类别与张数，类别下拉已锁定，不可修改类别。
         </p>
-        <!-- 批次1：通用键（保存=只读体检 / 导出zip / 删除图片）。模型设置键本批不摆（随批次4a）。 -->
+        <!-- 批次1：通用键（保存=只读体检 / 导出zip / 删除图片）；批次4a 补上「模型设置」（分类配置区）。 -->
         <div class="cls-actions">
           <div class="cls-actions-row">
+            <button
+              type="button"
+              class="secondary cls-modelcfg-btn"
+              title="配置分类大模型审核（qwen_classify_* 独立键：开关/模型接入/阈值/提示词/模拟模式）"
+              @click="openModelCfg"
+            >模型设置</button>
             <button
               type="button"
               class="secondary cls-save-btn"
@@ -918,8 +1126,9 @@
   <div v-if="showModelCfg" class="modal-overlay" @click.self="closeModelCfg">
     <div class="modal-box model-cfg-modal">
       <h3>AI 标注模型设置</h3>
-      <p class="hint">支持同时启用多个检测引擎，多引擎检测结果自动合并去重。保存后立即生效，无需重启后端。<br />启用千问后，AI 预标注会自动附加 <b>L2 审核</b>（漏标/粘连/标签错误/框质量/合规），也可通过"⋯更多 → AI 审核当前图"手动审核。</p>
-      <div class="cfg-block">
+      <p class="hint" v-if="!isClassifyTask">支持同时启用多个检测引擎，多引擎检测结果自动合并去重。保存后立即生效，无需重启后端。<br />启用千问后，AI 预标注会自动附加 <b>L2 审核</b>（漏标/粘连/标签错误/框质量/合规），也可通过"⋯更多 → AI 审核当前图"手动审核。</p>
+      <!-- 批次4a：分类数据集只显示下方「分类审核配置区」；检测/分割/OBB 弹窗各块零变化 -->
+      <div class="cfg-block" v-if="!isClassifyTask">
         <span class="cfg-title">检测引擎（可多选，同时使用）</span>
         <label class="row">
           <input type="checkbox" value="grounding_dino" v-model="modelCfg.detectors" />
@@ -965,7 +1174,7 @@
       </div>
       <!-- 标注形态只对分割任务开放：检测/旋转框数据集的形态由导入时声明的任务类型定死，
            在这里勾轮廓只会产出与任务不符的标签 -->
-      <div class="cfg-block" v-if="isSegTask">
+      <div class="cfg-block" v-if="isSegTask && !isClassifyTask">
         <span class="cfg-title">标注形态：轮廓（多边形）还是方框（四边形）</span>
         <label class="row">
           <input type="checkbox" v-model="samEnabledModel" />
@@ -977,7 +1186,7 @@
         </label>
         <p class="hint">怎么在图上分辨两种标注：<b>轮廓</b>=形状内有半透明填充、拐角是实心小方块（可拖动微调）、右侧列表带「分割」徽标；<b>方框</b>=只有一圈边框线、选中后八个手柄拉伸。</p>
       </div>
-      <div class="cfg-block" v-else>
+      <div class="cfg-block" v-else-if="!isClassifyTask">
         <span class="cfg-title">标注形态</span>
         <p class="hint">
           本数据集任务类型为 <b>{{ isObbTask ? '旋转框（obb）' : '检测（detect）' }}</b>，形态在导入时已确定，不能在这里切换。<br />
@@ -986,7 +1195,7 @@
             : 'AI 预标注只出水平方框；如需分割轮廓，请在上传数据集时选「分割」任务类型。' }}
         </p>
       </div>
-      <div class="cfg-block">
+      <div class="cfg-block" v-if="!isClassifyTask">
         <span class="cfg-title">AI 阈值</span>
         <label class="row">
           <span>置信度</span>
@@ -995,7 +1204,7 @@
           <input type="number" v-model.number="modelCfg.iou" min="0" max="1" step="0.05" class="w-input short" />
         </label>
       </div>
-      <div class="cfg-block" v-if="modelCfg.detectors.includes('qwen_vl')">
+      <div class="cfg-block" v-if="modelCfg.detectors.includes('qwen_vl') && !isClassifyTask">
         <span class="cfg-title">千问 VL 配置</span>
         <!-- 原来这里还有一个「启用千问 VL」复选框，勾了引擎还要再勾一次它才生效，
              容易漏（表现为保存后千问其实没跑）。现在以引擎勾选框为唯一开关。 -->
@@ -1071,6 +1280,91 @@
           <span class="dim">px（1024 够用；实测压到 768 并不会更快）</span>
         </label>
       </div>
+      <!-- ===== 批次4a：分类审核配置区（仅分类数据集显示；B4 §4.3 控件清单 13 键全在位，
+           读写走 GET/POST /sam/config；与检测 qwen_* 完全独立，保存只提交 qwen_classify_* 键） ===== -->
+      <template v-if="isClassifyTask">
+        <p class="hint">本数据集为<b>分类</b>任务：这里只配置「大模型审核」（qwen_classify_* 独立键），不影响检测/分割/OBB 的 AI 标注配置。保存后立即生效。</p>
+        <div class="cfg-block cls-cfg-block">
+          <span class="cfg-title">分类审核 · 开关</span>
+          <label class="row">
+            <input type="checkbox" v-model="modelCfg.qwen_classify_enabled" />
+            <span>启用分类大模型审核 <em class="dim">（独立开关；配置了下方独立服务地址时，即使检测千问总开关关闭也能启用）</em></span>
+          </label>
+          <label class="row">
+            <input type="checkbox" v-model="modelCfg.qwen_classify_mock" />
+            <span>模拟模式（测试注入，<b>绝不调用真实模型</b>）<em class="dim">（开启后审核面板顶部常驻「模拟模式，未调用真实模型」横幅）</em></span>
+          </label>
+        </div>
+        <div class="cfg-block cls-cfg-block">
+          <span class="cfg-title">分类审核 · 模型接入（留空复用全局千问配置）</span>
+          <label class="row">
+            <span>接入方式：</span>
+            <select v-model="modelCfg.qwen_classify_backend">
+              <option value="">（复用全局）</option>
+              <option value="ollama">Ollama（本地大模型，免费）</option>
+              <option value="dashscope">阿里云百炼 DashScope（云端 API）</option>
+            </select>
+          </label>
+          <label class="row">
+            <span>服务地址：</span>
+            <input type="text" v-model="modelCfg.qwen_classify_endpoint" class="w-input" placeholder="留空复用全局；配独立端点可绕过检测总开关" />
+          </label>
+          <label class="row">
+            <span>模型名：</span>
+            <input type="text" v-model="modelCfg.qwen_classify_model" class="w-input" placeholder="留空复用全局模型名" />
+          </label>
+          <label class="row">
+            <span>API Key：</span>
+            <input type="password" v-model="modelCfg.qwen_classify_api_key" class="w-input" placeholder="留空复用全局" />
+          </label>
+          <label class="row">
+            <span>单图超时(秒)：</span>
+            <input type="number" v-model.number="modelCfg.qwen_classify_timeout" min="10" max="600" class="w-input short" placeholder="留空复用全局" />
+          </label>
+        </div>
+        <div class="cfg-block cls-cfg-block">
+          <span class="cfg-title">分类审核 · 判定与保留</span>
+          <label class="row">
+            <span>置信度门槛：</span>
+            <input type="number" v-model.number="modelCfg.qwen_classify_confidence_threshold" min="0" max="1" step="0.05" class="w-input short" />
+            <span class="dim">0~1（两轮置信度取较小值；低于门槛不自动进改动清单，人工兜底）</span>
+          </label>
+          <label class="row">
+            <span>失败暂停比例：</span>
+            <input type="number" v-model.number="modelCfg.qwen_classify_pause_failure_ratio" min="0" max="1" step="0.05" class="w-input short" />
+            <span class="dim">0~1（本轮失败比例超过即自动暂停；续跑后失败计数归零重算）</span>
+          </label>
+          <label class="row">
+            <span>报告/备份保留(天)：</span>
+            <input type="number" v-model.number="modelCfg.qwen_classify_retention_days" min="1" max="3650" step="1" class="w-input short" />
+            <span class="dim">整数天（默认 180；过期批次目录在开局/启动时自动清理）</span>
+          </label>
+        </div>
+        <div class="cfg-block cls-cfg-block">
+          <span class="cfg-title">分类审核 · 提示词（留空用内置默认；文件名不进提示词）</span>
+          <div class="row" style="flex-direction:column;align-items:stretch;gap:4px">
+            <span>第一轮归类模板 <em class="dim">（占位符 {candidate_text} 候选类别定义）</em></span>
+            <textarea v-model="modelCfg.qwen_classify_prompt_template" rows="6" class="w-input"
+              style="font-family:monospace;font-size:12px;white-space:pre;resize:vertical"
+              placeholder="留空使用内置 CLASSIFY_PROMPT"></textarea>
+          </div>
+          <div class="row" style="flex-direction:column;align-items:stretch;gap:4px;margin-top:8px">
+            <span>第二轮复核模板 <em class="dim">（占位符 {candidate_text} {given_class}；同一模型内部一致性检查，非独立复核）</em></span>
+            <textarea v-model="modelCfg.qwen_classify_verify_prompt_template" rows="6" class="w-input"
+              style="font-family:monospace;font-size:12px;white-space:pre;resize:vertical"
+              placeholder="留空使用内置 CLASSIFY_VERIFY_PROMPT"></textarea>
+          </div>
+        </div>
+        <div class="cfg-block cls-cfg-block">
+          <details class="cls-cfg-advanced">
+            <summary>高级：模拟结果注入表（qwen_classify_mock_map，JSON）</summary>
+            <p class="hint">格式：{"图片路径": {"class":"类别","confidence":0.95,"verify_class":"类别","error":"错误文案"}}；仅模拟模式生效，未命中按图片内容稳定选类。</p>
+            <textarea v-model="modelCfg.qwen_classify_mock_map_text" rows="6" class="w-input"
+              style="font-family:monospace;font-size:12px;white-space:pre;resize:vertical"
+              placeholder="{}"></textarea>
+          </details>
+        </div>
+      </template>
       <div class="modal-footer">
         <button @click="closeModelCfg">取消</button>
         <button class="primary" @click="saveModelCfg">保存并应用</button>
@@ -1129,6 +1423,12 @@ import { autoLabelImage, interactiveLabelImage, pointLabelImage, erasePolygonReg
 import { listDatasets, approveDatasetReview } from '@/api/datasets'
 // 分类作业区：改类别 = 调后端把文件移到目标类别文件夹；批次1 新增分类删除接口 + 导出 zip（数据集页同款）
 import { reclassifyClassifyImage, getDatasetTree, deleteClassifyImage, exportAnnotatedDataset } from '@/api/datasets'
+// 批次4a：分类大模型审核（契约 分类审核_后端契约_20261210.md；确认是唯一写动作）
+import {
+  getClassifyAuditScope, startClassifyAuditBatch, getClassifyAuditBatch, getClassifyAuditSuggestions,
+  confirmClassifyAuditBatch, getClassifyAuditReport, rollbackClassifyAuditBatch,
+  resumeClassifyAuditBatch, downloadClassifyAuditReportCsv,
+} from '@/api/classifyAudit'
 import { showConfirm, showPrompt, showAlert } from '@/composables/useDialog'
 import { downloadFile } from '@/utils/download'
 import { showToast } from '@/utils/toast'
@@ -1193,6 +1493,20 @@ const modelCfg = ref<any>({
   qwen_audit_enabled: true,
   qwen_audit_batch: false,
   qwen_audit_prompt_template: '',
+  // ---- 批次4a：分类审核独立键（契约 §3 全表 13 键；仅分类数据集弹窗读写，检测键零触碰）----
+  qwen_classify_enabled: false,
+  qwen_classify_prompt_template: '',
+  qwen_classify_verify_prompt_template: '',
+  qwen_classify_confidence_threshold: 0.75,
+  qwen_classify_pause_failure_ratio: 0.1,
+  qwen_classify_retention_days: 180,
+  qwen_classify_backend: '',
+  qwen_classify_endpoint: '',
+  qwen_classify_model: '',
+  qwen_classify_api_key: '',
+  qwen_classify_timeout: null as number | null,
+  qwen_classify_mock: false,
+  qwen_classify_mock_map_text: '{}',
 })
 // 自动保存（防抖）
 const autoSaveTimer = ref<any>(null)
@@ -4510,6 +4824,23 @@ const openModelCfg = async () => {
     modelCfg.value.qwen_audit_enabled = cfg.qwen_audit_enabled !== false
     modelCfg.value.qwen_audit_batch = cfg.qwen_audit_batch === true
     modelCfg.value.qwen_audit_prompt_template = cfg.qwen_audit_prompt_template || ''
+    // ---- 批次4a：分类审核配置区回显（契约 §3 全表 13 键；只读回显，不写检测键）----
+    modelCfg.value.qwen_classify_enabled = cfg.qwen_classify_enabled === true
+    modelCfg.value.qwen_classify_prompt_template = cfg.qwen_classify_prompt_template || ''
+    modelCfg.value.qwen_classify_verify_prompt_template = cfg.qwen_classify_verify_prompt_template || ''
+    modelCfg.value.qwen_classify_confidence_threshold =
+      typeof cfg.qwen_classify_confidence_threshold === 'number' ? cfg.qwen_classify_confidence_threshold : 0.75
+    modelCfg.value.qwen_classify_pause_failure_ratio =
+      typeof cfg.qwen_classify_pause_failure_ratio === 'number' ? cfg.qwen_classify_pause_failure_ratio : 0.1
+    modelCfg.value.qwen_classify_retention_days =
+      typeof cfg.qwen_classify_retention_days === 'number' ? cfg.qwen_classify_retention_days : 180
+    modelCfg.value.qwen_classify_backend = cfg.qwen_classify_backend || ''
+    modelCfg.value.qwen_classify_endpoint = cfg.qwen_classify_endpoint || ''
+    modelCfg.value.qwen_classify_model = cfg.qwen_classify_model || ''
+    modelCfg.value.qwen_classify_api_key = cfg.qwen_classify_api_key || ''
+    modelCfg.value.qwen_classify_timeout = cfg.qwen_classify_timeout ?? null
+    modelCfg.value.qwen_classify_mock = cfg.qwen_classify_mock === true
+    modelCfg.value.qwen_classify_mock_map_text = JSON.stringify(cfg.qwen_classify_mock_map || {}, null, 2)
     showModelCfg.value = true
   } catch (e: any) {
     if (!e?.__toastShown) showToast('读取 AI 标注配置失败: ' + (e.response?.data?.detail || e.message), 'error', 4000)
@@ -4544,6 +4875,43 @@ const errText = (e: any): string => {
 
 const saveModelCfg = async () => {
   try {
+    // ---- 批次4a：分类数据集走独立保存分支——只提交 qwen_classify_* 13 键（POST /sam/config
+    //      为 exclude_unset 部分更新），绝不携带/覆盖任何检测 qwen_* 键与检测引擎配置 ----
+    if (isClassifyTask.value) {
+      let mockMap: Record<string, any> = {}
+      const rawMap = String(modelCfg.value.qwen_classify_mock_map_text || '').trim()
+      if (rawMap) {
+        try {
+          const parsed = JSON.parse(rawMap)
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not-object')
+          mockMap = parsed
+        } catch {
+          showToast('模拟结果注入表不是合法 JSON 对象，请检查后再保存', 'error', 5000)
+          return
+        }
+      }
+      await updateSamConfig({
+        qwen_classify_enabled: !!modelCfg.value.qwen_classify_enabled,
+        qwen_classify_prompt_template: modelCfg.value.qwen_classify_prompt_template || '',
+        qwen_classify_verify_prompt_template: modelCfg.value.qwen_classify_verify_prompt_template || '',
+        qwen_classify_confidence_threshold: numOr(modelCfg.value.qwen_classify_confidence_threshold, 0.75),
+        qwen_classify_pause_failure_ratio: numOr(modelCfg.value.qwen_classify_pause_failure_ratio, 0.1),
+        qwen_classify_retention_days: Math.round(numOr(modelCfg.value.qwen_classify_retention_days, 180)),
+        qwen_classify_backend: modelCfg.value.qwen_classify_backend || '',
+        qwen_classify_endpoint: modelCfg.value.qwen_classify_endpoint || '',
+        qwen_classify_model: modelCfg.value.qwen_classify_model || '',
+        qwen_classify_api_key: modelCfg.value.qwen_classify_api_key || '',
+        // 超时留空 = null（后端按 None 忽略 = 复用全局），清空不会被误写成 0
+        qwen_classify_timeout: modelCfg.value.qwen_classify_timeout === '' || modelCfg.value.qwen_classify_timeout === null
+          ? null : Math.round(numOr(modelCfg.value.qwen_classify_timeout, 90)),
+        qwen_classify_mock: !!modelCfg.value.qwen_classify_mock,
+        qwen_classify_mock_map: mockMap,
+      })
+      samConfig.value = await getSamConfig()
+      showModelCfg.value = false
+      showToast('分类审核配置已保存并生效', 'success')
+      return
+    }
     if (!modelCfg.value.detectors.length) {
       showToast('请至少勾选一个检测引擎', 'info', 4000)
       return
@@ -6375,13 +6743,14 @@ const clsHealClassifyItems = async (dsId: string, list: any[]) => {
   if (!dsId || !list.some((it: any) => !!it?.class_name)) return list
   // 先按台账精确还原（含后端改名的条目），再拉目录树兜底
   const moves = clsReadMoveMap(currentTask.value || '')
-  const mapped = list.map((it: any) => {
+  const applyMoves = (mv: Record<string, string>) => list.map((it: any) => {
     if (!it?.class_name) return it
-    const np = moves[String(it.image_path || '')]
+    const np = mv[String(it.image_path || '')]
     if (!np) return it
     const parts = String(np).split('/')
     return { ...it, image_id: np, image_path: np, class_name: parts.length >= 3 ? parts[1] : it.class_name }
   })
+  const mapped = applyMoves(moves)
   try {
     const tree: any = await getDatasetTree(dsId)
     const root = tree?.tree
@@ -6398,6 +6767,24 @@ const clsHealClassifyItems = async (dsId: string, list: any[]) => {
       }
     }
     if (truncated || !map.size) return mapped
+    // 台账是「历史移动」不是「当前真值」：同一张图可能先被改类/审核移动、又被撤回或手工改回。
+    // 台账目标已不在磁盘（且原路径仍在）→ 该条映射过期，丢弃后按磁盘真值兜底，
+    // 避免把已回原位的图再次映射到不存在的旧目标（左栏计数错＋大图/缩略图 404）。
+    const stale = Object.entries(moves).filter(([from, to]) => !map.has(to) && map.has(from))
+    if (stale.length) {
+      const fresh = { ...moves }
+      for (const [from] of stale) delete fresh[from]
+      return clsHealWithTree(applyMoves(fresh), map)
+    }
+    return clsHealWithTree(mapped, map)
+  } catch {
+    // 目录树拉不到就保持台账还原后的结果，不影响渲染
+    return mapped
+  }
+}
+// 目录树真值兜底（从 clsHealClassifyItems 拆出，行为不变）：路径在磁盘→校正类别；
+// 不在→同 split 同文件名唯一候选则跟随；否则丢弃，避免必然 404 的条目留在列表。
+const clsHealWithTree = (mapped: any[], map: Map<string, string>) => {
     // 同 split 同文件名 → 候选路径（改类别只换目录，不改文件名；后端改名会带类别前缀）
     const byName = new Map<string, Array<[string, string]>>()
     for (const [p, c] of map) {
@@ -6421,10 +6808,6 @@ const clsHealClassifyItems = async (dsId: string, list: any[]) => {
       // 磁盘上已不存在且无法唯一对应 → 丢弃，避免把必然 404 的条目留在列表里
     }
     return healed
-  } catch {
-    // 目录树拉不到就保持台账还原后的结果，不影响渲染
-    return mapped
-  }
 }
 
 // 改类别：调 /classify/reclassify 移动文件。成功后**必须重拉任务详情**：
@@ -6512,7 +6895,472 @@ const clsOnChangeClass = async (ev: Event) => {
   }
 }
 
+// ==================================================================
+// 批次4a：分类大模型审核（页内展开面板，交互照 分类审核_demo_减法版.html）
+// 契约：/classify-audit（分类审核_后端契约_20261210.md）。确认是唯一写动作；
+// 确认前不提前改本地状态。关闭面板即重置全部状态（批次已在后台的，重开按 batch_id 恢复）。
+// ==================================================================
+const auditOpen = ref(false)
+const auditStage = ref<'scope' | 'list' | 'result' | 'report'>('scope')
+const auditScope = ref<any>(null)
+const auditScopeLoading = ref(false)
+const auditSplitTrain = ref(true)
+const auditSplitVal = ref(false)
+const auditCatChecked = ref<Record<string, boolean>>({})
+const clsAuditBatchId = ref('')
+const auditStatus = ref<any>(null)
+const auditSuggestionsMeta = ref<any>(null)   // suggestions 顶层元信息（verify_mode/mock 等），与批次状态互为兜底
+const auditRows = ref<any[]>([])
+const auditCandidateClasses = ref<string[]>([])
+const auditExcluded = ref<Record<string, boolean>>({})
+const auditOverrides = ref<Record<string, string>>({})
+const auditBusy = ref(false)
+const auditConfirming = ref(false)
+const auditUndone = ref(false)
+const auditReport = ref<any>(null)
+const auditConfirmedCount = ref(0)
+const auditError = ref('')
+let clsAuditPollTimer: ReturnType<typeof setTimeout> | null = null
+let clsAuditPollToken = 0
+
+const auditTotal = computed(() => Number(auditStatus.value?.total ?? auditRows.value.length ?? 0))
+const auditDone = computed(() => Number(auditStatus.value?.done ?? 0))
+const auditRunning = computed(() => ['running', 'applying'].includes(String(auditStatus.value?.status || '')))
+// 教训②：复核方式取接口真实 verify_mode（批次状态 > 清单 > scope），文案随取值映射，未知值兜底显示原文
+const auditVerifyMode = computed(() => String(
+  auditStatus.value?.verify_mode || auditSuggestionsMeta.value?.verify_mode || auditScope.value?.verify_mode || ''))
+const AUDIT_VERIFY_TEXT: Record<string, string> = {
+  internal_consistency: '复核：同一模型内部一致性检查，非独立复核',
+  independent: '复核：独立模型复核',
+}
+const auditVerifyText = computed(() => {
+  const m = auditVerifyMode.value
+  if (!m) return ''
+  return AUDIT_VERIFY_TEXT[m] || `复核方式：${m}`
+})
+// 教训⑥：mock 横幅——接口 mock===true 时常驻（scope/进度/清单/报告四处随取值），文案用接口 mock_note
+const auditMock = computed(() =>
+  auditStatus.value?.mock === true || auditSuggestionsMeta.value?.mock === true ||
+  auditReport.value?.mock === true || auditScope.value?.mock === true)
+const auditMockNote = computed(() => String(
+  auditStatus.value?.mock_note || auditSuggestionsMeta.value?.mock_note ||
+  auditReport.value?.mock_note || auditScope.value?.mock_note || ''))
+// paused/cancelled/error/interrupted → 可续跑（已确认应用的批次后端不允许，排除）
+const auditResumable = computed(() =>
+  ['paused', 'cancelled', 'error', 'interrupted'].includes(String(auditStatus.value?.status || '')))
+const auditPauseText = computed(() => String(
+  auditStatus.value?.pause_reason || auditStatus.value?.error || '批次已暂停，已完成结果保留，可续跑'))
+const auditResuming = ref(false)
+const auditExporting = ref(false)
+// needs_attention / failed 行单独进「另 N 张需留意」折叠区，主表只放正常行
+const auditMainRows = computed(() => auditRows.value.filter((r) => !r.needs_attention && r.status !== 'failed'))
+const auditAttentionRows = computed(() => auditRows.value.filter((r) => r.needs_attention || r.status === 'failed'))
+const auditRowReason = (row: any) => {
+  const reason = String(row?.reason || '').trim()
+  const note = String(row?.note || '').trim()
+  if (reason && note && reason !== note) return `${reason}（${note}）`
+  return reason || note
+}
+// 范围面板类别顺序与左栏一致（张数多的在前），与 demo 快照同口径
+const auditScopeClasses = computed(() => {
+  const sc = auditScope.value
+  if (!sc) return [] as string[]
+  const n = (c: string) => Number(sc.counts?.train?.[c] || 0) + Number(sc.counts?.val?.[c] || 0)
+  return [...(sc.classes || [])].sort((a: string, b: string) => n(b) - n(a) || a.localeCompare(b, 'zh'))
+})
+// 类别色块：沿用平台类别色方案（clsBadgeColor 按类别名哈希取固定色），同类别任何视图颜色恒定
+const auditCatColor = (i: number) => clsBadgeColor(auditScopeClasses.value[i] || '')
+const auditSelectedClasses = computed(() =>
+  (auditScope.value?.classes || []).filter((c: string) => auditCatChecked.value[c]))
+const auditSelectedClassCount = computed(() => auditSelectedClasses.value.length)
+const auditSplitCount = (sp: string) => {
+  const d = auditScope.value?.counts?.[sp] || {}
+  return Object.values(d).reduce((s: number, n: any) => s + Number(n || 0), 0)
+}
+const auditCatCount = (c: string) => {
+  let n = 0
+  if (auditSplitTrain.value) n += Number(auditScope.value?.counts?.train?.[c] || 0)
+  if (auditSplitVal.value) n += Number(auditScope.value?.counts?.val?.[c] || 0)
+  return n
+}
+const auditSelectedImageCount = computed(() =>
+  auditSelectedClasses.value.reduce((s: number, c: string) => s + auditCatCount(c), 0))
+const auditEffective = (row: any) => {
+  const v = auditOverrides.value[row.image_id]
+  return v !== undefined ? v : (row.suggested_class || '')
+}
+const auditSetOverride = (row: any, v: string) => {
+  // 选回原建议 = 取消人工改判（与 demo overrides 语义一致）
+  if (!v || v === row.suggested_class) delete auditOverrides.value[row.image_id]
+  else auditOverrides.value[row.image_id] = v
+}
+const auditExcNote = (row: any) => String(row?.note || '').trim()
+const auditWillChange = (row: any) => {
+  if (auditExcluded.value[row.image_id]) return false
+  const eff = auditEffective(row)
+  if (!eff || eff === row.from_class) return false
+  // 契约：in_change_list=false（低置信度/存疑/失败）默认不进改动清单；人工改判视为显式纳入
+  const human = Object.prototype.hasOwnProperty.call(auditOverrides.value, row.image_id)
+  return human || row.in_change_list === true
+}
+const auditPendingCount = computed(() => auditRows.value.filter(auditWillChange).length)
+const auditReportRows = computed(() =>
+  ((auditReport.value?.items || []) as any[]).filter((it) => ['moved', 'restored', 'already_restored', 'conflict'].includes(String(it.result))))
+const auditResultText = (it: any) => {
+  const map: Record<string, string> = {
+    moved: '已改', restored: '已撤回', already_restored: '已撤回',
+    conflict: '冲突未覆盖', failed: '失败', skipped: '未改',
+  }
+  return map[String(it.result)] || String(it.result || '')
+}
+const auditResultMsg = computed(() => {
+  if (auditUndone.value) return `已撤回本次（${auditConfirmedCount.value} 张），文件已恢复到改前状态`
+  const s = auditReport.value?.summary
+  if (s && Number(s.failed) > 0 && Number(s.success) < Number(s.changed)) {
+    return `应用未全部成功：已改 ${s.success}/${s.changed} 张，失败项已按备份自动撤回，文件保持改前状态`
+  }
+  return `已改 ${auditConfirmedCount.value} 张，已备份，可撤回`
+})
+
+// 教训⑤：错误统一中文可读——业务错误取接口中文 detail（422 数组转文本）；
+// 兜底文案绝不回显 SystemExit 等内部原文（后端已归一，这里再兜一层网络/未知异常）
+const auditErrText = (e: any, fallback: string): string => {
+  // 接口中文 detail 优先（5xx 已由全局拦截器 toast 过，这里仍要在面板行内常驻可见）
+  const d = e?.response?.data?.detail
+  if (typeof d === 'string' && d) return d
+  if (d) return errText(e)
+  if (e?.__toastShown) return ''   // 网络级异常已弹「网络异常」toast，不再重复
+  const m = String(e?.message || '')
+  if (!m || /SystemExit|Traceback|internal server error/i.test(m)) return fallback
+  return m
+}
+
+const auditStopPolling = () => {
+  clsAuditPollToken++
+  if (clsAuditPollTimer) { clearTimeout(clsAuditPollTimer); clsAuditPollTimer = null }
+}
+const auditResetState = () => {
+  auditStopPolling()
+  auditScope.value = null
+  auditScopeLoading.value = false
+  clsAuditBatchId.value = ''
+  auditStatus.value = null
+  auditSuggestionsMeta.value = null
+  auditRows.value = []
+  auditResuming.value = false
+  auditExporting.value = false
+  auditCandidateClasses.value = []
+  auditExcluded.value = {}
+  auditOverrides.value = {}
+  auditBusy.value = false
+  auditConfirming.value = false
+  auditUndone.value = false
+  auditReport.value = null
+  auditConfirmedCount.value = 0
+  auditError.value = ''
+  auditSplitTrain.value = true
+  auditSplitVal.value = false
+}
+const auditApplyStatus = (st: any) => {
+  auditStatus.value = st
+  if (Array.isArray(st?.candidate_classes) && st.candidate_classes.length) {
+    auditCandidateClasses.value = st.candidate_classes
+  }
+}
+// 按批次状态决定落在哪一步（重开面板恢复 / 轮询收敛共用）
+const auditStageForStatus = (st: any) => {
+  const s = String(st?.status || '')
+  if (['applied', 'rolled_back', 'partial_rollback'].includes(s)) {
+    auditConfirmedCount.value = Number(st.applied || auditConfirmedCount.value || 0)
+    auditUndone.value = ['rolled_back', 'partial_rollback'].includes(s)
+    auditStage.value = 'result'
+  } else if (s === 'apply_failed') {
+    auditStage.value = 'result'
+  } else {
+    auditStage.value = 'list'
+  }
+}
+const auditLoadSuggestions = async () => {
+  if (!clsAuditBatchId.value) return
+  const res: any = await getClassifyAuditSuggestions(clsAuditBatchId.value)
+  auditSuggestionsMeta.value = res
+  auditRows.value = res.suggestions || []
+  if (Array.isArray(res.candidate_classes) && res.candidate_classes.length) {
+    auditCandidateClasses.value = res.candidate_classes
+  }
+  if (!auditStatus.value) auditApplyStatus(res)
+}
+const auditPoll = async () => {
+  if (!auditOpen.value || !clsAuditBatchId.value) return
+  const token = clsAuditPollToken
+  try {
+    const st: any = await getClassifyAuditBatch(clsAuditBatchId.value)
+    if (token !== clsAuditPollToken || !auditOpen.value) return
+    auditApplyStatus(st)
+    const s = String(st.status || '')
+    if (s === 'running') {
+      clsAuditPollTimer = setTimeout(auditPoll, 1500)
+      return
+    }
+    if (s === 'applying') {
+      // 确认应用在后台移动文件：只轮询进度（applied/apply_total），不动清单
+      auditConfirmedCount.value = Number(st.applied || 0)
+      clsAuditPollTimer = setTimeout(auditPoll, 1500)
+      return
+    }
+    // 非 running：拉全量清单落定；error/paused 把原因显给当前行区
+    await auditLoadSuggestions()
+    if (token !== clsAuditPollToken || !auditOpen.value) return
+    if (s === 'error' || s === 'paused') {
+      auditError.value = String(st.pause_reason || st.error || '批次已暂停，可在后台续跑后再确认')
+    }
+    if (['applied', 'apply_failed', 'rolled_back', 'partial_rollback'].includes(s)) {
+      try { auditReport.value = await getClassifyAuditReport(clsAuditBatchId.value) } catch { /* 报告缺失不阻断 */ }
+      auditConfirmedCount.value = Number(st.applied || auditReport.value?.summary?.changed || 0)
+      auditStageForStatus(st)
+    }
+  } catch (e: any) {
+    if (token !== clsAuditPollToken || !auditOpen.value) return
+    const t = auditErrText(e, '读取审核进度失败，正在自动重试')
+    if (t) auditError.value = t
+    clsAuditPollTimer = setTimeout(auditPoll, 3000)
+  }
+}
+const auditOpenPanel = async () => {
+  if (clsSealed.value || !clsDatasetId.value) return
+  auditResetState()
+  auditOpen.value = true
+  auditStage.value = 'scope'
+  auditScopeLoading.value = true
+  try {
+    const sc: any = await getClassifyAuditScope(clsDatasetId.value)
+    auditScope.value = sc
+    const checked: Record<string, boolean> = {}
+    for (const c of sc.classes || []) checked[c] = true   // 默认全选
+    auditCatChecked.value = checked
+    auditSplitTrain.value = true                          // 默认只勾 train
+    auditSplitVal.value = false
+    // 面板关着时批次仍在后台跑：重开按 batch_id 恢复，不重复开局
+    const lastId = sessionStorage.getItem('classifyAuditLastBatch:' + clsDatasetId.value) || ''
+    if (lastId) {
+      try {
+        const st: any = await getClassifyAuditBatch(lastId)
+        const dsId = clsDatasetId.value
+        clsAuditBatchId.value = lastId
+        auditApplyStatus(st)
+        const s = String(st.status || '')
+        if (s === 'running') {
+          auditStage.value = 'list'
+          await auditLoadSuggestions()
+          auditPoll()
+        } else if (s === 'applying') {
+          // 确认应用后台进行中：落结果页并轮询到终态（auditPoll 会取报告）
+          auditStage.value = 'result'
+          auditConfirmedCount.value = Number(st.applied || 0)
+          auditPoll()
+        } else if (['done', 'paused', 'cancelled', 'error', 'interrupted', 'applied', 'apply_failed', 'rolled_back', 'partial_rollback'].includes(s)) {
+          await auditLoadSuggestions()
+          // 暂停/出错重开面板也要看到原因（续跑按钮由 auditResumable 自动出现）
+          if (['paused', 'error', 'interrupted'].includes(s)) {
+            auditError.value = String(st.pause_reason || st.error || '批次已中断，可续跑')
+          }
+          if (['applied', 'apply_failed', 'rolled_back', 'partial_rollback'].includes(s)) {
+            try { auditReport.value = await getClassifyAuditReport(lastId) } catch { /* 忽略 */ }
+            auditConfirmedCount.value = Number(st.applied || auditReport.value?.summary?.changed || 0)
+          }
+          auditStageForStatus(st)
+          if (clsDatasetId.value !== dsId) return
+        }
+      } catch { /* 旧批次已清理：留在范围步 */ }
+    }
+  } catch (e: any) {
+    const t = auditErrText(e, '读取审核范围失败，请稍后重试')
+    if (t) auditError.value = t
+  } finally {
+    auditScopeLoading.value = false
+  }
+}
+const auditClosePanel = () => {
+  auditOpen.value = false
+  auditResetState()
+}
+const auditStart = async () => {
+  const sc = auditScope.value
+  if (!sc || auditBusy.value) return
+  if (sc.sealed || !sc.writable) {
+    auditError.value = '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件'
+    return
+  }
+  const splits = [
+    ...(auditSplitTrain.value ? ['train'] : []),
+    ...(auditSplitVal.value ? ['val'] : []),
+  ]
+  if (!splits.length) { auditError.value = '请至少勾选一个划分（train / val）'; return }
+  if (!auditSelectedClassCount.value || !auditSelectedImageCount.value) {
+    auditError.value = '请至少勾选一个有图片的类别'
+    return
+  }
+  auditBusy.value = true
+  auditError.value = ''
+  try {
+    const res: any = await startClassifyAuditBatch({
+      task_id: currentTask.value || sc.task_id || '',
+      dataset_id: clsDatasetId.value,
+      classes: auditSelectedClasses.value,   // 全选也显式传，避免后端按全目录取
+      splits,
+    })
+    clsAuditBatchId.value = res.batch_id
+    sessionStorage.setItem('classifyAuditLastBatch:' + clsDatasetId.value, res.batch_id)
+    auditApplyStatus(res)
+    auditRows.value = []
+    auditExcluded.value = {}
+    auditOverrides.value = {}
+    auditStage.value = 'list'
+    await auditLoadSuggestions().catch(() => { /* 首拉失败由轮询兜底 */ })
+    auditPoll()
+  } catch (e: any) {
+    const t = auditErrText(e, '启动审核失败，请稍后重试')
+    if (t) auditError.value = t
+  } finally {
+    auditBusy.value = false
+  }
+}
+// 确认成功/撤回后：按报告台账记「旧路径→新路径」，再重拉任务条目。
+// 不提前改 items：磁盘真值以 loadTaskItems（含 clsHealClassifyItems 校正）为准。
+const auditSyncAfterWrite = async (report: any) => {
+  const taskId = currentTask.value || ''
+  for (const it of report?.items || []) {
+    const from = String(it.image_id || '')
+    if (it.result === 'moved' && it.actual_path) clsRememberMove(taskId, from, String(it.actual_path))
+    // 撤回：台账记「移动后路径→原位」（旧版记 from→from 是空操作，清不掉 confirm 写入的
+    // from→新路径 映射，导致撤回后左栏仍按旧映射显示、且对已不存在的旧路径发 404 请求）
+    if (['restored', 'already_restored'].includes(String(it.result)) && it.actual_path) {
+      clsRememberMove(taskId, String(it.actual_path), from)
+    }
+  }
+  await loadTaskItems()
+}
+const auditConfirm = async () => {
+  if (!clsAuditBatchId.value || auditConfirming.value || auditRunning.value) return
+  const changes = auditRows.value.filter(auditWillChange).map((row) => ({
+    image_id: row.image_id,
+    to_class: auditEffective(row),
+    human_edited: Object.prototype.hasOwnProperty.call(auditOverrides.value, row.image_id),
+  }))
+  if (!changes.length) return
+  auditConfirming.value = true
+  auditError.value = ''
+  const token = clsAuditPollToken
+  try {
+    // 后端 confirm 为异步：立即返回 applying（或空清单时直接 applied+report），
+    // 真正移动在后台协程完成，必须轮询批次状态到终态再取报告，不能把 applying 当失败。
+    const res: any = await confirmClassifyAuditBatch(clsAuditBatchId.value, changes)
+    auditStage.value = 'result'
+    let report: any = res?.report || null
+    let st: any = res
+    if (!report) {
+      for (let i = 0; i < 240; i++) {   // 1.5s × 240 ≈ 6 分钟上限，超时留在结果页可刷新
+        await new Promise((r) => setTimeout(r, 1500))
+        if (token !== clsAuditPollToken || !auditOpen.value) return
+        st = await getClassifyAuditBatch(clsAuditBatchId.value)
+        auditApplyStatus(st)
+        if (String(st.status || '') !== 'applying') break
+      }
+      if (String(st.status || '') === 'applying') {
+        auditError.value = '应用仍在后台进行，可稍后重开面板查看结果'
+        return
+      }
+      try { report = await getClassifyAuditReport(clsAuditBatchId.value) } catch { /* 报告缺失不阻断 */ }
+    }
+    auditReport.value = report
+    auditApplyStatus(st)
+    auditConfirmedCount.value = Number(report?.summary?.success ?? st?.applied ?? changes.length)
+    // apply_failed / partial_rollback 时后端已自动撤回；applied 保持可撤
+    auditUndone.value = ['rolled_back', 'partial_rollback', 'apply_failed'].includes(String(st?.status || report?.status || ''))
+    if (String(st?.status || '') === 'apply_failed') {
+      auditError.value = String(st?.error || '应用失败，已按备份自动撤回')
+    }
+    await auditSyncAfterWrite(report)
+  } catch (e: any) {
+    const t = auditErrText(e, '确认应用失败，请稍后重试')
+    if (t) auditError.value = t
+  } finally {
+    auditConfirming.value = false
+  }
+}
+const auditUndo = async () => {
+  if (!clsAuditBatchId.value || auditUndone.value || auditBusy.value) return
+  auditBusy.value = true
+  auditError.value = ''
+  try {
+    const res: any = await rollbackClassifyAuditBatch(clsAuditBatchId.value)
+    auditUndone.value = true
+    auditReport.value = res.report || auditReport.value
+    if ((res.conflicts || []).length) {
+      auditError.value = `有 ${res.conflicts.length} 张原位已有不同文件，未覆盖（详见报告「冲突未覆盖」行）`
+    }
+    await auditSyncAfterWrite(res.report)
+  } catch (e: any) {
+    const t = auditErrText(e, '撤回失败，请稍后重试')
+    if (t) auditError.value = t
+  } finally {
+    auditBusy.value = false
+  }
+}
+// 续跑（后端重跑无结果＋上轮 failed，failed 归零重算，batch_id 不变）；resumed=0 表示已跑完，直接落定
+const auditResume = async () => {
+  if (!clsAuditBatchId.value || auditResuming.value) return
+  auditResuming.value = true
+  auditError.value = ''
+  try {
+    const res: any = await resumeClassifyAuditBatch(clsAuditBatchId.value)
+    const st: any = await getClassifyAuditBatch(clsAuditBatchId.value)
+    auditApplyStatus(st)
+    if (String(res?.status || st.status) === 'running') {
+      auditPoll()
+    } else {
+      await auditLoadSuggestions()
+    }
+  } catch (e: any) {
+    const t = auditErrText(e, '续跑失败，请稍后重试')
+    if (t) auditError.value = t
+  } finally {
+    auditResuming.value = false
+  }
+}
+// 教训③：导出报告 CSV（后端 /report.csv 生成，UTF-8 BOM；默认只导改动行，脚注口径一致）
+const auditExportCsv = async () => {
+  if (!clsAuditBatchId.value || auditExporting.value) return
+  auditExporting.value = true
+  try {
+    const blob = await downloadClassifyAuditReportCsv(clsAuditBatchId.value)
+    downloadFile(blob, `${clsAuditBatchId.value}_report.csv`)
+  } catch (e: any) {
+    if (!e?.__toastShown) {
+      showToast('导出 CSV 失败：' + (auditErrText(e, '未知错误') || '未知错误'), 'error', 4000)
+    }
+  } finally {
+    auditExporting.value = false
+  }
+}
+const auditShowReport = async () => {
+  auditStage.value = 'report'
+  if (auditReport.value || !clsAuditBatchId.value) return
+  try {
+    auditReport.value = await getClassifyAuditReport(clsAuditBatchId.value)
+  } catch (e: any) {
+    const t = auditErrText(e, '读取报告失败，请稍后重试')
+    if (t) auditError.value = t
+  }
+}
+// 换任务：面板与状态全部归零，绝不把上一个数据集的批次带过来
+watch(currentTask, () => {
+  auditOpen.value = false
+  auditResetState()
+})
+
 onUnmounted(() => {
+  auditStopPolling()
   unbindWindowListeners()
   // 组件真正销毁才摘跨标签消息监听（keep-alive 的 deactivated 不会走这里）
   unbindReviewMessageListener()
@@ -8249,4 +9097,93 @@ button.shape-note:hover {
 @media (max-width: 900px) {
   .cls-workspace { flex-direction: column; }
 }
+
+/* ============================================================
+   批次4a：分类大模型审核 · 页内面板 —— 照 分类审核_demo_减法版.html「唯一增量」段实现；
+   只作用于 .audit-panel / .toolbar-entry 内部，不影响检测/分割/OBB 与既有分类样式
+   ============================================================ */
+.toolbar-entry { background: #8e44ad; color: #fff; border: none; padding: 0.3rem 0.75rem; border-radius: 4px; cursor: pointer; font-size: 0.85rem; font-weight: normal; white-space: nowrap; }
+.toolbar-entry:hover:not(:disabled) { background: #732d91; }
+.toolbar-entry:disabled { background: #95a5a6; cursor: not-allowed; }
+.audit-panel { margin-bottom: 0.75rem; background: #fff; border: 1px solid #d9c4e8; border-left: 4px solid #8e44ad; border-radius: 8px; padding: 0.9rem 1rem; box-shadow: 0 4px 12px rgba(142,68,173,.12); max-height: 62vh; overflow: auto; }
+/* 检测区已有 .audit-head/.audit-title（AI 审核摘要卡），这里用 .audit-panel 前缀覆盖，仅限面板内 */
+.audit-panel .audit-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; position: sticky; top: -0.9rem; z-index: 6; background: #fff; padding: 0.1rem 0 0.55rem; border-bottom: 1px solid #eee; margin-bottom: 0; }
+.audit-panel .audit-title { font-size: 0.95rem; font-weight: 700; color: #8e44ad; }
+.audit-panel .audit-close { background: #eef0f3; color: #5b6673; border: 1px solid #d0d3d8; padding: 0.1rem 0.5rem; font-size: 1.15rem; line-height: 1.2; border-radius: 4px; cursor: pointer; }
+.audit-panel .audit-close:hover { background: #e2e5ea; color: #333; }
+/* 教训⑥：mock 常驻横幅（面板顶部，四步全在） */
+.audit-panel .audit-mock-banner { margin: 0.5rem 0 0; padding: 0.4rem 0.6rem; font-size: 0.82rem; font-weight: 600; color: #8a5a00; background: #fff3cd; border: 1px solid #f0d9a2; border-radius: 6px; }
+.audit-panel .audit-steps { display: flex; gap: 0.4rem; margin: 0.6rem 0 0.8rem; font-size: 0.76rem; color: #95a5a6; flex-wrap: wrap; }
+.audit-panel .audit-step { padding: 0.15rem 0.45rem; border-radius: 999px; background: #f4f6f8; }
+.audit-panel .audit-step.on { background: #f2e8f8; color: #8e44ad; font-weight: 700; }
+.audit-panel .narrow { max-width: 760px; margin: 0 auto; }
+.audit-panel .wide { max-width: 1180px; margin: 0 auto; }
+.audit-panel .flow-title { font-size: 1.05rem; color: #2c3e50; font-weight: 600; margin-bottom: 0.8rem; }
+.audit-panel .flow-title .step-no { color: #8e44ad; margin-right: 0.35rem; }
+.audit-panel .flow-sub { font-size: 0.78rem; color: #7f8c8d; margin-top: 0.4rem; }
+.audit-panel .split-seg { display: flex; gap: 1.2rem; margin: 0.6rem 0 0.9rem; font-size: 0.9rem; color: #37424d; }
+.audit-panel .split-seg label { cursor: pointer; }
+.audit-panel .cat-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.45rem; }
+.audit-panel .cat-row { display: flex; align-items: center; gap: 0.4rem; padding: 0.5rem 0.6rem; border: 1px solid #d0d3d8; border-radius: 6px; font-size: 0.88rem; cursor: pointer; }
+.audit-panel .cat-row:hover { border-color: #8e44ad; }
+.audit-panel .cat-row .cat-color { width: 10px; height: 10px; border-radius: 2px; }
+.audit-panel .cat-row .cat-n { margin-left: auto; font-size: 0.75rem; color: #7f8c8d; }
+.audit-panel .scope-foot { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }
+.audit-panel .scope-foot .scope-sum { font-size: 0.85rem; color: #5b6673; }
+/* demo 的 .ai-btn 规格（覆盖本页检测工具条的紧凑版 ai-btn，仅限面板内） */
+.ai-btn.audit-ai-btn { background: #8e44ad; color: #fff; border: none; padding: 0.5rem 1.1rem; border-radius: 4px; cursor: pointer; white-space: nowrap; font-weight: bold; font-size: 0.95rem; box-shadow: 0 2px 4px rgba(142, 68, 173, 0.3); display: inline-flex; align-items: center; gap: 0.35rem; }
+.ai-btn.audit-ai-btn:hover:not(:disabled) { background: #732d91; }
+.ai-btn.audit-ai-btn:disabled { background: #95a5a6; box-shadow: none; cursor: not-allowed; }
+.audit-panel .review-head { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.5rem; }
+.audit-panel .review-head .done-text { font-size: 0.9rem; color: #2c3e50; font-weight: 600; white-space: nowrap; }
+.audit-panel .thin-bar { flex: 1; height: 4px; background: #e8ebef; border-radius: 2px; overflow: hidden; }
+.audit-panel .thin-bar i { display: block; height: 100%; background: #8e44ad; }
+.audit-panel .backup-hint { margin: 0 0 0.7rem; font-size: 0.78rem; color: #155724; }
+.audit-panel .table-wrap { max-height: 42vh; overflow: auto; border: 1px solid #dfe3e8; border-radius: 6px; }
+.audit-panel table.sug { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+.audit-panel table.sug th { position: sticky; top: 0; z-index: 2; background: #f7f8fa; color: #5b6673; text-align: left; font-weight: 600; padding: 0.5rem 0.6rem; border-bottom: 1px solid #dfe3e8; white-space: nowrap; }
+.audit-panel table.sug td { padding: 0.4rem 0.6rem; border-bottom: 1px solid #eef0f3; vertical-align: middle; }
+.audit-panel table.sug tr.excluded { opacity: 0.55; }
+.audit-panel table.sug tr:hover { background: #faf7fc; }
+.audit-panel .cell-img { display: flex; align-items: center; gap: 0.45rem; }
+.audit-panel .cell-img img { flex: 0 0 auto; width: 46px; height: 30px; object-fit: cover; border-radius: 3px; background: #22303a; }
+.audit-panel .cell-img .fname { font-family: ui-monospace, Consolas, monospace; color: #5b6873; font-size: 0.78rem; white-space: nowrap; }
+.audit-panel .exc-mark { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 50%; background: #f0d9a2; color: #8a5a00; font-size: 0.65rem; font-weight: 700; cursor: help; }
+.audit-panel .tag { display: inline-block; font-size: 0.74rem; padding: 0.1rem 0.4rem; border-radius: 8px; background: #eef0f3; color: #5b6673; white-space: nowrap; }
+.audit-panel .tag.sug-tag { background: #f2e8f8; color: #8e44ad; font-weight: 600; }
+.audit-panel .tag.conf-高 { background: #d4edda; color: #155724; }
+.audit-panel .tag.conf-中 { background: #fff3cd; color: #856404; }
+.audit-panel .tag.conf-低 { background: #f8d7da; color: #721c24; }
+.audit-panel td.ck, .audit-panel td.sel { text-align: center; }
+.audit-panel td.sel select { width: auto; min-width: 96px; padding: 0.25rem 0.4rem; font-size: 0.78rem; }
+.audit-panel .list-foot { display: flex; align-items: center; gap: 1rem; margin-top: 0.9rem; }
+.audit-panel .list-foot .foot-note { font-size: 0.85rem; color: #5b6673; }
+.audit-panel .list-foot .ai-btn { margin-left: auto; }
+.audit-panel .result-msg { font-size: 1.05rem; color: #155724; background: #d4edda; border: 1px solid #c3e6cb; border-radius: 6px; padding: 0.8rem 1rem; }
+.audit-panel .result-actions { display: flex; align-items: center; gap: 1rem; margin-top: 1rem; }
+.audit-panel .result-actions a, .audit-panel .back-link { color: #2c6ec5; font-size: 0.88rem; text-decoration: none; cursor: pointer; }
+.audit-panel .result-actions a:hover, .audit-panel .back-link:hover { text-decoration: underline; }
+.audit-panel .result-note { font-size: 0.78rem; color: #7f8c8d; margin-top: 0.8rem; }
+.audit-panel .report-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+.audit-panel .report-table th, .audit-panel .report-table td { padding: 0.45rem 0.6rem; border-bottom: 1px solid #eef0f3; text-align: left; }
+.audit-panel .report-table th { background: #f7f8fa; color: #5b6673; }
+.audit-panel .ok-text { color: #155724; }
+/* 业务错误行内提示 / 空态 */
+.audit-panel .audit-error { margin: 0 0 0.6rem; font-size: 0.82rem; color: #8a5a00; background: #fff8e6; border: 1px solid #f0d9a2; border-radius: 6px; padding: 0.4rem 0.6rem; }
+.audit-panel .audit-empty { text-align: center; color: #8a97a3; padding: 1rem 0.6rem; }
+/* 教训②复核方式一行小字（面板标题旁）；paused 横幅；需留意折叠区＋行内原因；教训③导出入口 */
+.audit-panel .audit-verify-note { font-size: 0.74rem; color: #7f8c8d; margin-left: 0.6rem; margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.audit-panel .audit-pause-banner { display: flex; align-items: center; gap: 0.8rem; margin: 0 0 0.6rem; font-size: 0.82rem; color: #8a5a00; background: #fff8e6; border: 1px solid #f0d9a2; border-radius: 6px; padding: 0.45rem 0.6rem; }
+.audit-panel .audit-pause-banner .ai-btn { margin-left: auto; padding: 0.3rem 0.8rem; font-size: 0.82rem; }
+.audit-panel .row-reason { font-size: 0.72rem; color: #8a97a3; margin-top: 0.15rem; max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.audit-panel .attention-fold { margin-top: 0.6rem; border: 1px solid #f0d9a2; border-radius: 6px; background: #fffdf5; }
+.audit-panel .attention-fold > summary { cursor: pointer; padding: 0.45rem 0.6rem; font-size: 0.82rem; color: #8a5a00; user-select: none; }
+.audit-panel .attention-fold .attention-wrap { border: none; border-top: 1px solid #f0d9a2; border-radius: 0; max-height: 30vh; }
+.audit-panel .report-actions { display: flex; align-items: center; gap: 1rem; }
+.audit-panel .audit-export-btn { margin-left: auto; background: #fff; color: #8e44ad; border: 1px solid #8e44ad; padding: 0.3rem 0.8rem; border-radius: 4px; cursor: pointer; font-size: 0.82rem; white-space: nowrap; }
+.audit-panel .audit-export-btn:hover:not(:disabled) { background: #f2e8f8; }
+.audit-panel .audit-export-btn:disabled { color: #95a5a6; border-color: #95a5a6; cursor: not-allowed; }
+/* 批次4a：分类配置区（弹窗内高级折叠） */
+.cls-cfg-advanced > summary { cursor: pointer; font-size: 13px; color: #333; user-select: none; }
+.cls-cfg-advanced .hint { margin: 6px 0; }
 </style>
