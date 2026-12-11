@@ -511,6 +511,8 @@ class SAMService:
         # 最近一次千问 HTTP 失败的真实原因（含响应体）。批量审核据此把
         # 「模型名不存在」这类配置错误显示到界面，而不是只报「无输出」。
         self._last_qwen_error: Optional[str] = None
+        # B80-FIX：最近一次千问响应的 finish_reason（"length"=输出截断证据），失败取证落盘用。
+        self._last_qwen_finish_reason: Optional[str] = None
 
     # ------------------------------------------------------------------
     # 配置读写
@@ -2572,9 +2574,18 @@ class SAMService:
                 ],
             }
         try:
+            # B80-FIX：清掉上一次的陈旧失败原因/finish_reason，避免串到本次成功请求。
+            self._last_qwen_error = None
+            self._last_qwen_finish_reason = None
             req = urllib.request.Request(url, data=_json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=cfg.get("qwen_timeout", 90)) as resp:
                 body = _json.loads(resp.read().decode("utf-8"))
+            # B80-FIX：记录 finish_reason（"length"=输出被上下文预算截断的直接证据），
+            # 供失败取证落盘；不改请求体（仍不设 max_tokens），返回内容逐字节不变。
+            try:
+                self._last_qwen_finish_reason = (body.get("choices") or [{}])[0].get("finish_reason")
+            except Exception:
+                self._last_qwen_finish_reason = None
             return ((body.get("message") or {}).get("content")
                     or (body.get("choices") or [{}])[0].get("message", {}).get("content")
                     or "")
@@ -2749,18 +2760,21 @@ class SAMService:
             bbox_hint += ("；obb 为旋转框四角点 [[x1,y1],[x2,y2],[x3,y3],[x4,y4]]"
                           "（沿边框顺序，与 bbox 同一坐标空间）")
 
-        # B-71 上下文超限防护（仅 obb 链路）：线上 vLLM max_model_len=4096，多框图
+        # B-71 上下文超限防护（obb）：线上 vLLM max_model_len=4096，多框图
         # prompt 会撞限（B-69 实测 13 框图 prompt 4022 token，20.7% 框无声丢失）。
         # 方案：按框数分批送审（默认每批 <=8 框，配置 qwen_audit_max_boxes_per_request），
         # 每批独立画框/提示词/解析，结论按 box_id 合并；任一批失败 → 整图显式失败并
-        # 带上真实原因（含上下文超限字样），绝不静默丢框。detect/segment 不分批（原行为）。
+        # 带上真实原因（含上下文超限字样），绝不静默丢框。
         # obb 一律走分批器（哪怕只有 1 框）：4096 预算下「输入撞限 400」与「输出截断
         # 致 JSON 不完整」都可能发生在任意框数（B-71 实测 4 框图 prompt 3755 + 输出即撞限），
         # 分批器内含「失败对半拆分递归」兜底，单框仍失败才显式报错。
+        # B80-FIX：detect 高框数图复用同一分批器（8192 预算下整图单次调用 ≥50 框
+        # 必撞限，B80 取证 37 张全挂）。detect 仅框数 > max_per 才分批——≤max_per
+        # 单批直发下方原路径（与改前逐字节一致）；segment 仍不分批（原行为）。
         max_per = int(cfg.get("qwen_audit_max_boxes_per_request") or 8)
-        if is_obb and max_per > 0:
-            return self._qwen_audit_obb_batched(img_abs, audit_dets, labels, classes,
-                                                labels_text, bbox_hint, cfg, max_per)
+        if max_per > 0 and (is_obb or (task_type == "detect" and len(audit_dets) > max_per)):
+            return self._qwen_audit_batched(img_abs, audit_dets, labels, classes,
+                                            labels_text, bbox_hint, cfg, max_per, is_obb)
 
         dets_text = json.dumps(audit_dets, ensure_ascii=False)
         # 审核系统提示词：用户自定义模板优先（占位符 {labels_text}/{dets_text}/{bbox_hint}），未配置回退内置默认
@@ -2815,15 +2829,21 @@ class SAMService:
                      "是否贴住目标边缘为准。")
         return note
 
-    def _qwen_audit_obb_batched(self, img_abs, audit_dets, labels, classes,
-                                labels_text, bbox_hint, cfg, max_per):
+    def _qwen_audit_batched(self, img_abs, audit_dets, labels, classes,
+                            labels_text, bbox_hint, cfg, max_per, is_obb=True):
         """B-71：obb 多框图按框数分批送审（防 4096 上下文撞限静默丢框）。
 
         每批独立画框/渲染提示词/解析，box_reviews 按 box_id 合并（各批 box_id 不相交），
         missed_targets 合并后按多边形 IoU 去重（跨批可能报同一漏标）。
         任一批推理失败 → 整图返回 (None, 原因)，原因里带批号与底层错误（含上下文超限），
         由调用方计入失败——绝不把「没审到的框」静默当成 keep。
+
+        B80-FIX 泛化：is_obb=False 时供 detect 高框数图复用同一套分批/对半重审机制，
+        仅画框附言与 user_msg 措辞按 task 切换（与 detect 单批原路径逐字节一致）；
+        obb 调用缺省 is_obb=True，行为与改前完全一致。
         """
+        import logging
+        _logger = logging.getLogger(__name__)
         batches = [audit_dets[i:i + max_per] for i in range(0, len(audit_dets), max_per)]
         merged_reviews, raw_missed, notes = [], [], []
         scans = []
@@ -2849,10 +2869,16 @@ class SAMService:
                     drawn = bool(b64)
                 except Exception as e:
                     print(f"qwen audit: 画框副本生成失败，回退无框原图 {img_abs}: {e}")
+            # B80-FIX：每次请求前清掉陈旧错误，防止上一批的失败原因串到本批。
+            self._last_qwen_error = None
             if drawn:
-                sys_msg += self._audit_draw_note(obb=True)
-                user_msg = (f"类别定义：\n{labels_text}\n\n预标注旋转框（编号与图上 #标签对应）：\n{dets_text}\n"
-                            f"请逐个查看图上 #编号 旋转框内的实际内容，审核这张图片。")
+                sys_msg += self._audit_draw_note(obb=is_obb)
+                if is_obb:
+                    user_msg = (f"类别定义：\n{labels_text}\n\n预标注旋转框（编号与图上 #标签对应）：\n{dets_text}\n"
+                                f"请逐个查看图上 #编号 旋转框内的实际内容，审核这张图片。")
+                else:
+                    user_msg = (f"类别定义：\n{labels_text}\n\n预标注框（编号与图上 #标签对应）：\n{dets_text}\n"
+                                f"请逐个查看图上 #编号 框内的实际内容，审核这张图片。")
                 content = self._qwen_chat_raw(cfg, sys_msg, user_msg, b64, img_abs)
             else:
                 user_msg = f"类别定义：\n{labels_text}\n\n预标注框：\n{dets_text}\n请审核这张图片。"
@@ -2863,6 +2889,13 @@ class SAMService:
             part = self._parse_qwen_audit(content, chunk, labels, classes,
                                           img_abs=img_abs, cfg=cfg) if content else None
             parse_bad = bool(content) and (not part or not part.get("ok"))
+            # B80-FIX 可观测性：推理失败/解析失败把 raw + finish_reason + 请求框数
+            # 落盘（datasets/{ds}/audit_failures/），并打 warning 日志，不再静默。
+            if ctx_hit or parse_bad or not content:
+                try:
+                    self._dump_audit_failure(img_abs, cfg, chunk, content, part, why, depth)
+                except Exception as dump_e:
+                    print(f"qwen audit: 失败取证落盘失败 {img_abs}: {dump_e}")
             if (ctx_hit or parse_bad) and len(chunk) > 1 and depth < 6:
                 # 输入撞限（400）或输出被 4096 预算截断（JSON 不完整）→ 框数减半重试。
                 # 每半的 dets_text/输出都约减半，递归到单框为止；单框仍失败才显式报错。
@@ -2890,7 +2923,15 @@ class SAMService:
         for bi, chunk in enumerate(batches):
             part, err = _run_chunk(chunk, 0)
             if err:
-                return None, f"第{bi + 1}/{len(batches)}批 {err}"
+                # B80-FIX：批量失败不再静默——warning 日志带图/批号/真实原因。
+                _logger.warning("qwen audit: 分批审核失败 %s 第%d/%d批 框%d~%d: %s",
+                                img_abs, bi + 1, len(batches),
+                                chunk[0].get("box_id"), chunk[-1].get("box_id"), err)
+                # HTTP 400「Input length exceeds」等撞限/截断错误已走对半拆分仍失败：
+                # 中文文案保留并注明「已自动拆分重试」（仅 detect 新链路加注；
+                # obb 失败文案逐字节维持 B-71 原样，零改动）。
+                note = "（已自动拆分重试）" if (n_ctx_split and not is_obb) else ""
+                return None, f"第{bi + 1}/{len(batches)}批{note} {err}"
             merged_reviews.extend(part.get("box_reviews") or [])
             raw_missed.extend(part.get("missed_targets") or [])
             if part.get("scan_summary"):
@@ -2963,6 +3004,51 @@ class SAMService:
         if notes:
             audit["prompt_notes"] = notes
         return audit, ""
+
+    def _dump_audit_failure(self, img_abs, cfg, chunk, content, part, why, depth):
+        """B80-FIX：审核失败取证落盘 + warning 日志（不再静默）。
+
+        目录跟随现有 audit 产物约定（audit_recall/ 同级）：
+        datasets/{ds}/audit_failures/{image_id}/{时间戳}_d{深度}_n{框数}.json，
+        内容含 raw 全文 / finish_reason / 请求框数与 box_id / 底层错误 / task / model。
+        数据集定位失败时回退 DATA_DIR/audit_failures/_unknown/，绝不因落盘失败丢审核。
+        """
+        import logging
+        logger = logging.getLogger(__name__)
+        finish = getattr(self, "_last_qwen_finish_reason", None)
+        ids = [d.get("box_id") for d in chunk]
+        logger.warning(
+            "qwen audit: 失败取证 %s 请求%d框(depth=%d) finish_reason=%s error=%s raw_len=%d",
+            img_abs, len(chunk), depth, finish, why or (part or {}).get("error") or "",
+            len(content or ""))
+        ds_dir = None
+        try:
+            p = Path(img_abs).resolve()
+            for parent in p.parents:
+                if parent.parent == settings.DATASETS_DIR.resolve():
+                    ds_dir = parent
+                    break
+        except Exception:
+            ds_dir = None
+        image_id = Path(img_abs).stem
+        base = ((ds_dir / "audit_failures") if ds_dir
+                else (settings.DATA_DIR / "audit_failures" / "_unknown")) / image_id
+        base.mkdir(parents=True, exist_ok=True)
+        fname = f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_d{depth}_n{len(chunk)}.json"
+        save_json_atomic(base / fname, {
+            "image": str(img_abs),
+            "image_id": image_id,
+            "task": str((cfg or {}).get("qwen_audit_task") or "detect"),
+            "model": (cfg or {}).get("qwen_model"),
+            "box_count": len(chunk),
+            "box_ids": ids,
+            "depth": depth,
+            "finish_reason": finish,
+            "error": why or (part or {}).get("error") or "",
+            "raw": content or "",
+            "at": datetime.now().isoformat(),
+            "schema": 1,
+        }, backup=False)
 
     def _qwen_recall_only(self, img_abs: Path, labels_desc: Optional[dict],
                           cfg: dict, classes: list) -> tuple:
