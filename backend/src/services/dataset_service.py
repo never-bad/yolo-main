@@ -647,6 +647,12 @@ CLASSIFY_LOOSE_TIP = (
     "（文件夹名即类别名，不含标注文件）"
 )
 
+# B84：分类集最终只有 1 个类别时的非阻断警告（prepare / 封板返回体 warning 字段）。
+# 单类分类训练学不到判别能力，指标恒 100%；用户可能故意单类（分批补图），故只提示不拒绝。
+CLASSIFY_SINGLE_CLASS_WARNING = (
+    "该数据集只有 1 个类别，分类训练无法学到判别能力，指标恒 100%，请检查包结构"
+)
+
 # 分类数据集在「非 split 模式」下不算类别文件夹的保留目录名（与旧 _prepare_classify_dataset 一致）
 _CLASSIFY_RESERVED_DIRS = {"images", "labels", "previews", "thumbnails", "__pycache__"}
 
@@ -786,8 +792,9 @@ def analyze_dataset_layout(rel_paths, has_split: Optional[bool] = None) -> dict:
         划分根下的散图（train/001.jpg）记为 loose_splits
       - 否则：类别 = 根下「含图片的直接子目录」名，跳过保留目录名（images/labels/...）；
         根下散图（001.jpg）记为 loose_images
-      - 多包一层根目录（我的数据集/猫/001.jpg）天然被递归识别为 1 个类别（同 prepare 现状），
-        不单独特判
+      - 多包一层根目录：本函数不特判（保持纯判定）；B84 起由调用方先剥壳——
+        prepare 侧 _strip_classify_shell_dir（磁盘）、上传预校验侧
+        _strip_classify_shell_members（路径清单），剥壳后仍走本函数既有规则
 
     has_split：传 True/False 可强制指定（prepare 以解压后的真实目录为准，能识别「空 train/
     目录」这类只有目录没有文件的情况）；不传则按路径清单推断（上传预校验只能看到文件名）。
@@ -857,6 +864,169 @@ def analyze_dataset_layout(rel_paths, has_split: Optional[bool] = None) -> dict:
     }
 
 
+# ===== B84：分类上传「外层壳目录」剥离（仅 classify，检测/分割/OBB 零改动）=====
+# 实证缺陷：用户包 yolov8_cls/train/<类>/… + val/… 顶层唯一目录被当唯一类别，
+# 内部递归拍扁 → 全部图归入单类 yolov8_cls，练出恒 100% 废模型。
+# 规则（最小而稳）：顶层恰好 1 个目录、无散文件，且该目录内满足任一：
+#   ① 含 train/ 或 val/ 子目录；
+#   ② 含 ≥2 个子目录且这些子目录内直接是图片（多类平铺）
+# → 剥掉外壳降一层再走既有判定；最多递归 2 层（防套娃）。其余结构行为零改动。
+_CLASSIFY_SHELL_MAX_DEPTH = 2
+
+
+# 剥壳判定忽略的平台自有文件（prepare 清目录时刻意保留 meta.json，写回时会产生 .bak）
+_CLASSIFY_SHELL_IGNORE_FILES = {"meta.json", "meta.json.bak", "data.yaml"}
+
+
+def _classify_visible_entries(d: Path):
+    """列出目录直接子项（跳过隐藏 / __MACOSX / .staging，与既有过滤规则一致）。"""
+    dirs, files = [], []
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                if e.name.startswith(".") or e.name.lower() == "__macosx":
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        dirs.append(Path(e.path))
+                    elif e.is_file(follow_symlinks=False):
+                        files.append(Path(e.path))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return dirs, files
+
+
+def _classify_dir_has_direct_images(d: Path) -> bool:
+    """目录内是否「直接是图」（只看直接子文件，与 _is_layout_image 同白名单/排除规则）。"""
+    _dirs, files = _classify_visible_entries(d)
+    for f in files:
+        if f.suffix.lower() not in IMG_SUFFIX:
+            continue
+        if any(f.stem.lower().endswith(k) for k in EXCLUDE_KEYWORDS):
+            continue
+        return True
+    return False
+
+
+def _classify_shell_content_ok(d: Path) -> bool:
+    """壳目录内容是否满足剥壳条件：① 含 train/val 子目录；② ≥2 个子目录且子目录内直接是图。"""
+    subs, _files = _classify_visible_entries(d)
+    if {s.name.lower() for s in subs} & {"train", "val"}:
+        return True  # ① 壳内 train/val（用户实证结构 yolov8_cls/train|val/<类>/）
+    return len(subs) >= 2 and all(_classify_dir_has_direct_images(s) for s in subs)  # ② 多类平铺
+
+
+def _classify_shell_child(root: Path):
+    """B84 剥壳判定：root 顶层恰好 1 个目录、无任何散文件，且沿「唯一目录链」向下
+    至多 _CLASSIFY_SHELL_MAX_DEPTH 层内找到满足条件的内容 → 返回该顶层目录；否则 None。
+    （链式下探让双层套娃 outer/inner/train|val 一次判定通过；每次只上移一层，
+    外层 strip 循环最多 2 次 → 总层数仍封顶 2，三层套娃只剥 2 层。）
+    顶层多目录 / 根散图 / 壳内单类（真单类包）等其它结构一律返回 None，行为不变。
+    """
+    dirs, files = _classify_visible_entries(root)
+    # 根上的平台自有文件（meta.json/.bak/data.yaml）不算「散文件」，不影响剥壳判定
+    files = [f for f in files if f.name.lower() not in _CLASSIFY_SHELL_IGNORE_FILES]
+    if len(dirs) != 1 or files:
+        return None
+    shell = dirs[0]
+    node = shell
+    for _ in range(_CLASSIFY_SHELL_MAX_DEPTH):
+        if _classify_shell_content_ok(node):
+            return shell
+        subs, inner_files = _classify_visible_entries(node)
+        if len(subs) != 1 or inner_files:
+            return None  # 链断了：既不是合格壳内容，也不是可继续下探的唯一目录
+        node = subs[0]
+    return None
+
+
+def _strip_classify_shell_dir(root: Path) -> int:
+    """B84：解包后就地剥掉分类包外层壳目录（内容上移一层），最多 2 层，返回剥壳层数。
+
+    只移动、不删除任何图片：内容逐项 shutil.move 到上一层（prepare 已清空数据目录，
+    同名冲突时跳过移动并告警，绝不覆盖），最后 rmdir 只删已空的壳目录（非空则保留）。
+    zip 与 tar 解包产物同路径生效；仅 classify 分支调用，其它任务零改动。
+    """
+    peeled = 0
+    for _ in range(_CLASSIFY_SHELL_MAX_DEPTH):
+        shell = _classify_shell_child(root)
+        if shell is None:
+            break
+        for child in list(shell.iterdir()):
+            dst = root / child.name
+            if dst.exists():
+                logger.warning(f"classify shell-strip: 目标已存在，跳过移动 {child} -> {dst}")
+                continue
+            shutil.move(str(child), str(dst))
+        try:
+            shell.rmdir()  # 只删空目录；有残留（冲突跳过项）则原样保留
+        except OSError:
+            logger.warning(f"classify shell-strip: 壳目录非空未删除：{shell}")
+            break
+        peeled += 1
+        logger.info(f"classify shell-strip: 剥掉外层壳目录「{shell.name}」（第 {peeled} 层）")
+    return peeled
+
+
+def _strip_classify_shell_members(rel_paths) -> list:
+    """B84 剥壳的纯路径版（上传预校验用，规则与 _classify_shell_child 完全一致）。
+
+    输入相对路径清单（zip namelist），返回剥壳后的清单；不满足剥壳条件原样返回。
+    """
+    entries = []
+    for rel in rel_paths or ():
+        parts = _layout_parts(rel)
+        if parts:
+            entries.append(parts)
+
+    def _children(prefix):
+        dirs, files = set(), set()
+        for parts in entries:
+            if len(parts) <= len(prefix) or [p.lower() for p in parts[:len(prefix)]] != [p.lower() for p in prefix]:
+                continue
+            if len(parts) == len(prefix) + 1:
+                files.add(parts[-1])
+            else:
+                dirs.add(parts[len(prefix)])
+        return dirs, files
+
+    def _content_ok(prefix):
+        subs, _f = _children(prefix)
+        if {s.lower() for s in subs} & {"train", "val"}:
+            return True  # ① 壳内 train/val
+        # ② 壳内多类平铺：≥2 个子目录且每个子目录内直接是图
+        return len(subs) >= 2 and all(
+            any(_is_layout_image([s, f]) for f in _children(prefix + [s])[1])
+            for s in subs
+        )
+
+    depth = 0
+    while depth < _CLASSIFY_SHELL_MAX_DEPTH:
+        dirs, files = _children([])
+        if len(dirs) != 1 or files:
+            break
+        shell = next(iter(dirs))
+        # 沿唯一目录链下探至多 2 层找合格内容（与 _classify_shell_child 同规则，双层套娃）
+        prefix, found = [shell], False
+        for _ in range(_CLASSIFY_SHELL_MAX_DEPTH):
+            if _content_ok(prefix):
+                found = True
+                break
+            subs, inner_files = _children(prefix)
+            if len(subs) != 1 or inner_files:
+                break
+            prefix = prefix + [next(iter(subs))]
+        if not found:
+            break
+        entries = [p[1:] for p in entries if len(p) > 1 and p[0].lower() == shell.lower()]
+        depth += 1
+    if depth == 0:
+        return list(rel_paths or ())
+    return ["/".join(p) for p in entries]
+
+
 def _zip_member_names(archive_path: Path):
     """只读 zip 中央目录拿成员名（不解压、不读图片，几千张图也是毫秒级）。
 
@@ -881,6 +1051,10 @@ def precheck_dataset_structure(archive_path: Path, task: Optional[str]):
     names = _zip_member_names(archive_path)
     if names is None:
         return None  # 非 zip：见 _zip_member_names 说明
+    if task == "classify":
+        # B84：与 prepare 同一套剥壳规则（壳内 train/val 或壳内多类平铺），
+        # 保证「上传预校验」与「准备」判定一致；其它任务零改动
+        names = _strip_classify_shell_members(names)
     layout = analyze_dataset_layout(names)
     if layout["image_count"] == 0:
         # 检测/分割/OBB/分类都一样：没有任何图片的包无法准备（_validate_archive 只认
@@ -1940,6 +2114,9 @@ class DatasetService:
             result["split_layout"] = classify_result["split_layout"]
             result["split_counts"] = dict(classify_result["split_counts"])
             result["user_keep_splits"] = meta.get("user_keep_splits")
+            # B84：最终只有 1 个类别 → 非阻断警告（用户可能故意单类，只提示不拒绝）
+            if len(classify_result["classes"]) == 1:
+                result["warning"] = CLASSIFY_SINGLE_CLASS_WARNING
         return result
     
     async def mark_prepare_failed(self, dataset_id: str, reason: str) -> None:
@@ -2061,6 +2238,10 @@ class DatasetService:
         返回 {"classes", "class_counts", "image_count", "renamed", "splits"}
         """
         loose_tip = CLASSIFY_LOOSE_TIP
+
+        # 0) B84 剥壳：顶层唯一目录且内含 train/val 或 ≥2 个多类平铺子目录 → 上移一层，
+        #    最多 2 层（防套娃）；其余结构零改动。zip/tar 解包产物同路径生效。
+        _strip_classify_shell_dir(root_dir)
 
         # 1) 结构判定交给共享纯函数 analyze_dataset_layout（upload_dataset 的上传前预校验
         #    调的是同一个函数）：「散图 / 一张图都没有」这两种拒绝理由只维护一份，
@@ -5154,6 +5335,9 @@ class DatasetService:
             f"classify dataset {dataset_id} sealed: "
             f"class_splits={payload['class_splits']} mode={payload['link_mode']}"
         )
+        # B84：封板后最终只有 1 个类别 → 返回体加非阻断警告（不影响封板结果与训练链）
+        if len(payload.get("class_counts") or {}) == 1:
+            meta["warning"] = CLASSIFY_SINGLE_CLASS_WARNING
         return meta
 
     def _seal_classify_keep_split(self, dataset_dir: Path, meta: dict, val_ratio: float) -> dict:
