@@ -110,10 +110,12 @@
           <!-- 通用预训练：内置 YOLO / 自定义导入 -->
           <div v-if="pretrainSource === 'universal'" class="form-group">
             <label class="model-label">预训练模型</label>
-            <div class="model-selector">
+            <!-- L3：已手选自定义权重时置灰版本/大小两下拉（保留 DOM，布局稳定），
+                 下方给一行灰字说明；清除手选（选回「使用上方 YOLO 预训练模型」）即时恢复 -->
+            <div class="model-selector" :class="{ 'manual-weight-locked': manualWeightSelected }">
               <div class="version-select">
                 <label>YOLO版本</label>
-                <select v-model="selectedVersion" :disabled="training">
+                <select v-model="selectedVersion" :disabled="training || manualWeightSelected">
                   <option v-for="[key, config] in versionOptions" :key="key" :value="key">
                     {{ config.name }}
                   </option>
@@ -121,13 +123,14 @@
               </div>
               <div class="size-select">
                 <label>模型大小</label>
-                <select v-model="selectedModelSize" :disabled="training">
+                <select v-model="selectedModelSize" :disabled="training || manualWeightSelected">
                   <option v-for="model in currentVersionModels" :key="model.size" :value="model.size">
                     {{ model.size.toUpperCase() }} - {{ model.name }}
                   </option>
                 </select>
               </div>
             </div>
+            <small v-if="manualWeightSelected" class="manual-weight-note">已手选权重文件，版本/大小选择不生效；在下方选回「使用上方 YOLO 预训练模型」可恢复</small>
             <div class="custom-model-block">
               <label class="custom-model-label">
                 <button type="button" class="add-model-btn" @click="ptFile?.click()" :disabled="uploadingPt">
@@ -1224,6 +1227,10 @@ const restoreTrainFormConfig = () => {
 // 自定义导入的 .pt 预训练模型
 const customModels = ref<any[]>([])
 const customSelectedPath = ref('')
+// L3：是否已手选自定义权重（下拉选中即真值）。仅通用预训练来源下消费：
+// 为真时版本/大小两下拉置灰（拼名逻辑零改动，watch 本就有 !customSelectedPath 保护），
+// 选回「使用上方 YOLO 预训练模型」（''）即时恢复。全 task 一致生效。
+const manualWeightSelected = computed(() => !!customSelectedPath.value)
 const uploadingPt = ref(false)
 const ptFile = ref<HTMLInputElement | null>(null)
 
@@ -3396,6 +3403,20 @@ onUnmounted(() => {
 
 .model-selector select {
   width: 100%;
+}
+
+/* L3：手选权重后版本/大小下拉置灰降级（保留 DOM，仅视觉降透明 + 禁用光标） */
+.model-selector.manual-weight-locked {
+  opacity: 0.55;
+}
+.model-selector.manual-weight-locked select {
+  cursor: not-allowed;
+}
+/* L3：置灰原因说明，一行灰字 */
+.manual-weight-note {
+  display: block;
+  margin-top: 4px;
+  color: #95a5a6;
 }
 
 .loading-state {
