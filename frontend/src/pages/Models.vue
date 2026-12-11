@@ -97,7 +97,7 @@
               <td class="cell-arch">{{ modelArch(model) }}</td>
               <td class="cell-data">
                 <span class="d-data">{{ modelDatasetText(model) }}</span>
-                <span v-if="model.classes?.length" class="d-classes">{{ model.classes.length }} 类</span>
+                <span v-if="model.classes?.length" class="d-classes" :title="classListText(model.classes)">{{ model.classes.length }} 类</span>
               </td>
               <td class="cell-map">
                 <!-- 分类模型（task=classify）：显示 top1/top5，替代检测口径的空指标位 -->
@@ -345,6 +345,7 @@
                 </tr>
                 <tr><td>创建时间</td><td>{{ detailModel?.created_at || '-' }}</td></tr>
                 <tr><td>类别数量</td><td>{{ detailModel?.classes?.length || 0 }}</td></tr>
+                <tr v-if="detailModel?.classes?.length"><td>类别清单</td><td class="cls-class-list">{{ classListText(detailModel.classes) }}</td></tr>
                 <tr><td>图片尺寸</td><td>{{ detailModel?.imgsz || '-' }}</td></tr>
                 <tr><td>训练轮数</td><td>{{ detailModel?.epochs || '-' }}</td></tr>
                 <tr v-if="detailModel?.file_size_mb"><td>模型大小</td><td>{{ detailModel.file_size_mb }} MB</td></tr>
@@ -658,6 +659,9 @@ const modelMapText = (m: any) => {
 }
 // 分类模型判定：仅 task=classify 走 top1/top5 分支，其余类型（检测/分割/OBB/task 缺失）走原 mAP 分支
 const isClassify = (m: any) => String(m?.task || m?.model_info?.task || '').trim().toLowerCase() === 'classify'
+// 只读类别名清单：按索引列出模型自身 classes（检测/分割/分类通用，不写死分类）
+const classListText = (classes: any[] | undefined) =>
+  (classes || []).map((c: any, i: number) => `${i}: ${c}`).join(' / ')
 // top1/top5 百分比：0.81818→81.8%，1.0→100%（去掉无意义的 .0）
 const fmtClassifyPct = (v: any) => (v == null ? '—' : `${Math.round(Number(v) * 1000) / 10}%`)
 // 列表卡片文案：核心指标优先训练最优轮口径，缺该口径才回退 val 口径
@@ -2110,6 +2114,13 @@ const doRollbackMerge = async (logIndex: number) => {
 .detail-table td:first-child {
   color: #7f8c8d;
   width: 120px;
+}
+
+/* 基本信息里的只读类别清单：长清单自动换行，避免撑破弹窗表格 */
+.cls-class-list {
+  color: #1976d2;
+  word-break: break-word;
+  line-height: 1.6;
 }
 
 .class-tags {

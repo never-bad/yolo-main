@@ -138,9 +138,14 @@
             挂载 <b>{{ m.dataset_count || 0 }}</b> 个数据集
             <span v-if="pendingCount(m)" class="row-pending">（{{ pendingCount(m) }} 个待处理）</span>
           </div>
-          <div class="mc-row">
+          <div
+            v-if="!isPureClassifyLibrary(m)"
+            class="mc-row"
+            :title="isMixedLibrary(m) ? '检测标签空间：本库含检测等非分类数据，此处标签是检测标注的标签空间，不是分类类别' : undefined"
+          >
             标签 <b>{{ m.classes?.length || 0 }}</b> 类
             <span class="row-meta" v-if="m.classes?.length">· {{ classPreview(m) }}</span>
+            <span class="row-meta detect-note" v-if="isMixedLibrary(m)">· 检测标签空间</span>
           </div>
           <div class="mc-row">
             最新模型 <b v-if="latestModelText(m)" class="row-model">{{ latestModelText(m) }}</b>
@@ -150,6 +155,7 @@
 
         <div class="mc-foot">
           <span class="status-tag" :class="m.status">{{ statusLabel(m.status) }}</span>
+          <span v-for="t in libraryTaskBadges(m)" :key="t.key" class="task-badge" :class="'tb-' + t.key" :title="t.title">{{ t.label }}</span>
           <span v-if="m.version" class="version-badge" title="最新模型版本">最新 {{ normVer(m.version) }}</span>
           <span class="enter">进入详情 →</span>
         </div>
@@ -345,6 +351,51 @@ function statusLabel(status?: string): string {
     inactive: '停用'
   }
   return map[status] || status
+}
+
+// ---- 首页卡片任务类型徽标 ----
+// 库根（empty=true）自身无 task 字段；从卡片自身与本库下模型（library_root_id 指向卡片）的非空 task 推导。
+// 1~2 类并列展示；超过 2 类退化为「混合任务」、无有效 task 退化为「未识别」，title 说明来源。
+const TASK_LABELS: Record<string, string> = { detect: '检测', segment: '分割', obb: '旋转框', classify: '分类' }
+function libraryTaskBadges(m: any): { key: string; label: string; title: string }[] {
+  const cid = m?.model_id
+  const tasks = Array.from(new Set(
+    models.value
+      .filter((x: any) => x && x.task && (x.model_id === cid || x.library_root_id === cid))
+      .map((x: any) => String(x.task).trim().toLowerCase())
+  ))
+  const src = '由本库下模型的任务类型推导'
+  if (!tasks.length) return [{ key: 'unknown', label: '未识别', title: src + '：库下模型暂无 task 字段' }]
+  if (tasks.length > 2) return [{ key: 'mixed', label: '混合任务', title: src + '：' + tasks.join(' + ') }]
+  return tasks.map(t => ({ key: t, label: TASK_LABELS[t] || t, title: src }))
+}
+
+// ---- L2a：纯分类库隐藏「标签 N 类」行（用户拍板选项 a，K14 §1.3） ----
+// 按「库内是否存在非 classify 的数据集/模型版本」判定，不能只看最新版本 task
+// （q2lib 混合库：4 个检测集在用库根 obj 字典 + 分类版本，必须保留展示并标注）。
+// 数据来源均为本页已加载的 listModels()/listDatasets()，无新增接口。
+function libraryScopedItems(m: any): { ds: any[]; vers: any[] } {
+  const cid = m?.model_id
+  const ds = datasets.value.filter((d: any) => d && (d.library_root_id === cid || d.model_id === cid))
+  const vers = models.value.filter((x: any) => x && !x.empty && (x.library_root_id || x.model_id) === cid)
+  return { ds, vers }
+}
+const normTask = (x: any) => String(x?.task || x?.model_info?.task || x?.dataset_info?.task || '').trim().toLowerCase()
+function libraryHasNonClassify(m: any): boolean {
+  const { ds, vers } = libraryScopedItems(m)
+  return [...ds, ...vers, m].some((x: any) => { const t = normTask(x); return !!t && t !== 'classify' })
+}
+function libraryHasClassify(m: any): boolean {
+  const { ds, vers } = libraryScopedItems(m)
+  return [...ds, ...vers, m].some((x: any) => normTask(x) === 'classify')
+}
+// 纯分类库 = 有 classify 证据且无任何非 classify 数据集/版本；无证据时保守展示（不隐藏）
+function isPureClassifyLibrary(m: any): boolean {
+  return libraryHasClassify(m) && !libraryHasNonClassify(m)
+}
+// 混合库：分类与非分类并存，标签行保留并标注「检测标签空间」
+function isMixedLibrary(m: any): boolean {
+  return libraryHasClassify(m) && libraryHasNonClassify(m)
 }
 
 // ---- 卡片操作（⋯ 菜单） ----
@@ -870,6 +921,11 @@ onActivated(() => {
   font-size: 0.78rem;
 }
 
+/* L2a 混合库：标签行旁「检测标签空间」灰字说明 */
+.row-meta.detect-note {
+  color: #8a6d1b;
+}
+
 .row-model {
   color: #2e7d32;
 }
@@ -912,6 +968,22 @@ onActivated(() => {
   border-radius: 10px;
   border: 1px solid #cfe0ff;
 }
+
+/* 首页卡片任务类型徽标：配色沿用 DatasetUpload 的 badge 系列，紧邻状态徽标，不改卡片层级 */
+.task-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.task-badge.tb-classify { background: #e3edfb; color: #1f4e8c; border-color: #a9c6ec; } /* badge-classify 同款 */
+.task-badge.tb-detect { background: #d4efdf; color: #1e7e4a; border-color: #9ed4b4; } /* badge-b 同款 */
+.task-badge.tb-segment { background: #e8d9f5; color: #6c3483; border-color: #c9a8e0; } /* badge-a 同款 */
+.task-badge.tb-obb { background: #eee5d5; color: #8a6d1b; border-color: #d8c490; } /* badge-archived 同款 */
+.task-badge.tb-mixed,
+.task-badge.tb-unknown { background: #f1f3f5; color: #6b7c93; border-color: #dde3ea; }
 
 .enter {
   margin-left: auto;

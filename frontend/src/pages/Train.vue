@@ -136,14 +136,25 @@
                 </button>
                 自定义导入的模型
               </label>
-              <select v-if="filteredCustomModels.length" v-model="customSelectedPath" :disabled="training" @change="onSelectCustomModel">
+              <!-- L2b（拍板 K14 §2.5c）：常驻当前任务徽标（复用数据集卡片 TASK_BADGE 口径），
+                   让用户知道自己在什么态，权重下拉按此过滤 -->
+              <span class="custom-task-badge" :title="selectedDatasetTask ? '自定义权重按该任务类型过滤' : '未选中数据集：显示全部自定义权重'">
+                当前任务：{{ selectedDatasetTask ? TASK_BADGE[selectedDatasetTask] : '未选数据集（全部显示）' }}
+              </span>
+              <select v-if="filteredCustomModels.length || customModels.length" v-model="customSelectedPath" :disabled="training" @change="onSelectCustomModel">
                 <option value="">-- 使用上方 YOLO 预训练模型 --</option>
                 <option v-for="cm in filteredCustomModels" :key="cm.path" :value="cm.path">
                   {{ cm.filename }} ({{ (cm.size / 1024 / 1024).toFixed(1) }} MB)
                 </option>
               </select>
-              <small v-else-if="customModels.length">已导入的自定义模型均与当前数据集类型不匹配（按类型过滤后无可用项），可点「添加」上传对应类型权重</small>
+              <small v-else-if="customModels.length">已导入的自定义模型均与当前数据集类型不匹配（按类型过滤后无可用项），可点「添加」上传对应类型权重{{ isClassifySelected ? '，或勾选下方「显示未识别权重」' : '' }}</small>
               <small v-else>尚未导入自定义模型，可点「添加」上传 .pt 权重文件</small>
+              <!-- L2b（拍板 §2.5c）：classify 态默认只显 -cls（未知后缀也藏），
+                   勾选后放行未知("")项兜底命名不规范的合法分类权重；detect/segment/obb 无此开关，逻辑零改动 -->
+              <label v-if="isClassifySelected" class="unknown-weights-opt">
+                <input type="checkbox" v-model="showUnknownClassifyWeights" :disabled="training" />
+                显示未识别权重（文件名无法判定类型的权重，可能是命名不规范的分类权重）
+              </label>
               <input ref="ptFile" type="file" accept=".pt" class="pt-file-input" @change="handlePtFile" />
             </div>
             <small>当前选择: {{ currentModelLabel }}</small>
@@ -221,6 +232,8 @@
       <div v-if="suggestGolden || suggestReason" class="l2-panel">
         <div class="l2-head">
           <span class="l2-title">L2 智能推荐 —— 系统按硬件与数据量自动计算，点击档位一键应用</span>
+          <!-- L2b（拍板 K14 §3.4a）：classify 态标注口径占位；数值不写死，一律按接口返回展示 -->
+          <span v-if="isClassifySelected" class="l2-cls-note">推荐值按分类口径</span>
         </div>
         <!-- 三层分档卡片：基准（稳定优先）/ 白银（均衡）/ 黄金（效率最优） -->
         <div v-if="suggestTiers.length" class="tier-row">
@@ -248,11 +261,15 @@
           <div v-if="resourceEstimate.imageCount > 0" class="l2-resource">
             <span class="res-item">⏱ 预计耗时：约 {{ resourceEstimate.time }}</span>
             <span class="res-item">🖥 显存占用：约 {{ resourceEstimate.mem }}GB<template v-if="resourceEstimate.totalGpu"> / {{ resourceEstimate.totalGpu }}GB 可用</template></span>
+            <!-- L2b：显存/耗时锚点（yolov8n@640@batch32）为检测标定，classify 态如实标注 -->
+            <span v-if="isClassifySelected" class="res-note-cls">按检测口径估算，仅供参考</span>
           </div>
           <div class="l2-formulas">
             <div v-for="(f, k) in suggestGolden.formulas" :key="k" class="l2-formula">{{ f }}</div>
           </div>
         </div>
+        <!-- L2b：CPU 环境 golden=null、资源预估区不渲染，classify 口径灰字挂面板底部兜底，保证常驻可见 -->
+        <div v-if="isClassifySelected && !(suggestGolden && resourceEstimate.imageCount > 0)" class="res-note-cls l2-cls-foot">耗时/显存预估按检测口径估算，仅供参考</div>
         <div v-if="suggestReason" class="l2-reason">{{ suggestReason }}</div>
       </div>
       <div class="form-group adv-block">
@@ -341,17 +358,21 @@
         <div class="augment-block" style="grid-column: 1 / -1; margin-top: 14px;">
           <div style="font-weight: 600; margin-bottom: 8px;">数据增强策略（留空 = 沿用 ultralytics 默认）</div>
           <div class="grid adv-grid" style="grid-template-columns: repeat(4, 1fr);">
-            <div class="form-group">
+            <!-- L2b（拍板 K14 §3.4a）：mosaic/mixup/copy_paste/perspective/close_mosaic 分类增强管线不消费
+                 （ClassificationDataset 不读这些键，无效被忽略），classify 态条件渲染隐藏；
+                 切回 detect/segment/obb 原样恢复。crop_fraction 是 ultralytics 8.3.251 已移除的僵尸键
+                 （cfg removed_keys 静默丢弃），全 task 移除输入框，提交时统一不传（见 sanitizeTrainParams）。 -->
+            <div v-if="!isClassifySelected" class="form-group">
               <label>Mosaic 概率</label>
               <input v-model.number="trainForm.mosaic" type="number" step="0.1" min="0" max="1" placeholder="1.0" :disabled="training" />
               <small>多图拼接增强 (0~1)</small>
             </div>
-            <div class="form-group">
+            <div v-if="!isClassifySelected" class="form-group">
               <label>MixUp 概率</label>
               <input v-model.number="trainForm.mixup" type="number" step="0.1" min="0" max="1" placeholder="0.0" :disabled="training" />
               <small>图像混合增强 (0~1)</small>
             </div>
-            <div class="form-group">
+            <div v-if="!isClassifySelected" class="form-group">
               <label>Copy-Paste 概率</label>
               <input v-model.number="trainForm.copy_paste" type="number" step="0.1" min="0" max="1" placeholder="0.0" :disabled="training" />
               <small>实例复制粘贴 (0~1)</small>
@@ -361,7 +382,7 @@
               <input v-model.number="trainForm.flipud" type="number" step="0.1" min="0" max="1" placeholder="0.0" :disabled="training" />
               <small>上下翻转概率 (0~1)</small>
             </div>
-            <div class="form-group">
+            <div v-if="!isClassifySelected" class="form-group">
               <label>透视 perspective</label>
               <input v-model.number="trainForm.perspective" type="number" step="0.0001" min="0" max="0.001" placeholder="0.0" :disabled="training" />
               <small>透视畸变比例</small>
@@ -371,25 +392,31 @@
               <input v-model.number="trainForm.erasing" type="number" step="0.1" min="0" max="0.9" placeholder="0.4" :disabled="training" />
               <small>随机擦除概率</small>
             </div>
-            <div class="form-group">
-              <label>随机裁剪 crop_fraction</label>
-              <input v-model.number="trainForm.crop_fraction" type="number" step="0.05" min="0" max="1" placeholder="0.0" :disabled="training" />
-              <small>随机裁剪比例</small>
-            </div>
-            <div class="form-group">
+            <div v-if="!isClassifySelected" class="form-group">
               <label>收尾关 Mosaic</label>
               <input v-model.number="trainForm.close_mosaic" type="number" step="1" min="0" placeholder="10" :disabled="training" />
               <small>最后 N 轮关 Mosaic (0=不关)</small>
             </div>
+            <!-- L2b：auto_augment 自由文本改下拉（全 task）。ultralytics 只认空/randaugment/augmix/autoaugment，
+                 其它字符串 ValueError 训练启动即崩（检测同样崩，K14 §3.2 已证）。存量档案的其它值
+                 以 disabled 的「自定义(原值)」项兼容展示，不崩、也选不了新非法值。 -->
             <div class="form-group">
-              <label>自动增强策略</label>
-              <input v-model="trainForm.auto_augment" type="text" placeholder="randaugment" :disabled="training" />
-              <small>留空=关闭 (检测一般用不到)</small>
+              <label>自动增强策略 auto_augment</label>
+              <select v-model="trainForm.auto_augment" :disabled="training">
+                <option value="">关闭（默认，留空不传）</option>
+                <option value="randaugment">randaugment</option>
+                <option value="augmix">augmix</option>
+                <option value="autoaugment">autoaugment</option>
+                <option v-if="legacyAutoAugment" :value="legacyAutoAugment" disabled>自定义({{ legacyAutoAugment }})</option>
+              </select>
+              <small>{{ legacyAutoAugment ? '历史档案存有非标准值（ultralytics 不识别，会导致训练报错），请改选上方合法项' : '仅支持这几种策略；非法值会导致训练启动报错，已改为下拉防误填' }}</small>
             </div>
           </div>
         </div>
       </div>
-      <div class="adv-enhance">
+      <!-- L2b（拍板 K14 §3.4a）：回忆集混训/困难样本/空白样本抽样对 classify 无效
+           （后端 _merge_training_extras 仅 not is_classify 执行），classify 态整块条件渲染隐藏 -->
+      <div v-if="!isClassifySelected" class="adv-enhance">
         <div class="form-group">
           <label class="check-line">
             <input type="checkbox" v-model="trainForm.recall_enabled" :disabled="training" />
@@ -1200,15 +1227,39 @@ const customSelectedPath = ref('')
 const uploadingPt = ref(false)
 const ptFile = ref<HTMLInputElement | null>(null)
 
+// L2b（拍板 K14 §3.4a）：当前主数据集是否分类态——增强参数条件渲染 / L2 口径文案的统一开关。
+// detect/segment/obb/未选集 → false，所有控件与 HEAD 一致。
+const isClassifySelected = computed(() => selectedDatasetTask.value === 'classify')
+
+// L2b（拍板 K14 §2.5c）：classify 态「显示未识别权重」开关。默认 false=只显 -cls；
+// 勾上放行 task=''（文件名判不出类型）的项，兜底命名不规范的合法分类权重。
+// 仅 classify 分支消费该开关，detect/segment/obb 与未选集全显兜底逻辑零改动。
+const showUnknownClassifyWeights = ref(false)
+
 // 批次3 新增⑥：自定义权重按数据集类型过滤（接口 task 字段=文件名特征判定；
 // ''=未知仍显示，不误藏；未选数据集显示全部）
+// L2b：classify 态收紧未知放行（拍板 §2.5c），勾选「显示未识别权重」后才放行 ''。
 const filteredCustomModels = computed(() => {
   const t = selectedDatasetTask.value
   if (!t) return customModels.value
+  if (t === 'classify') {
+    return customModels.value.filter((cm: any) => {
+      const ct = String(cm?.task || '').trim().toLowerCase()
+      return ct === 'classify' || (showUnknownClassifyWeights.value && !ct)
+    })
+  }
   return customModels.value.filter((cm: any) => {
     const ct = String(cm?.task || '').trim().toLowerCase()
     return !ct || ct === t
   })
+})
+
+// L2b：存量档案兼容——auto_augment 已改下拉（全 task），旧 localStorage/任务档案若存了
+// 非标准值，以 disabled 的「自定义(原值)」项展示；用户只能改选合法项，不能再输入新非法值。
+const AUTO_AUGMENT_LEGAL = ['', 'randaugment', 'augmix', 'autoaugment']
+const legacyAutoAugment = computed(() => {
+  const v = String(trainForm.value.auto_augment ?? '')
+  return v && !AUTO_AUGMENT_LEGAL.includes(v) ? v : ''
 })
 
 // 当前版本的模型列表
@@ -1264,6 +1315,8 @@ watch(selectedVersion, (newVersion) => {
 // ===== 批次3 新增⑥：切换数据集任务类型时，把权重选择对齐到该类型 =====
 // 只做「类型不匹配才调整」，类型相同/未选集时不碰用户选择（检测行为与 HEAD 一致）。
 watch(selectedDatasetTask, (t) => {
+  // L2b：切数据集回到 classify 态时重置「显示未识别权重」开关，保证默认只显 -cls
+  if (t === 'classify') showUnknownClassifyWeights.value = false
   if (!t || pretrainSource.value !== 'universal') return
   // 官方版本：分类只有 v8/v11 有 -cls 资产，其它版本收敛到 v8
   if (t === 'classify' && !(CLS_VERSION_KEYS as readonly string[]).includes(selectedVersion.value)) {
@@ -1595,6 +1648,15 @@ const loadCustomModels = async () => {
   }
 }
 
+// L2b：classify 态下勾选/取消「显示未识别权重」后，若当前已选权重被过滤隐藏，
+// 与 loadCustomModels 同口径清掉选择回落官方权重（取消勾选时可能把已选的未知项藏掉）
+watch(filteredCustomModels, (list) => {
+  if (customSelectedPath.value && !list.some((cm: any) => cm.path === customSelectedPath.value)) {
+    customSelectedPath.value = ''
+    trainForm.value.model_name = generateModelName()
+  }
+})
+
 // 处理用户选择的 .pt 文件并上传
 const handlePtFile = async (event: any) => {
   const file = event.target.files?.[0]
@@ -1708,6 +1770,18 @@ const sanitizeTrainParams = (p: TrainJobRequest): TrainJobRequest => {
   if (out.batch === '' || out.batch == null) out.batch = 32
   // 文本框清空 = 关闭该项增强，不能传空字符串（argparse 会收到 --auto-augment ''）
   if (out.auto_augment === '') out.auto_augment = undefined
+  // L2b：classify 态不传检测专属/分类无效的增强键与样本池参数（控件已隐藏，但 localStorage
+  // 存档可能残留旧值；后端对分类本就忽略，这里统一不传保持请求干净）。detect 态零改动。
+  if (isClassifySelected.value) {
+    for (const k of ['mosaic', 'mixup', 'copy_paste', 'perspective', 'close_mosaic',
+      'hard_sample_ratio', 'background_sample_ratio'] as const) {
+      out[k] = undefined
+    }
+    out.recall_enabled = false
+  }
+  // L2b：crop_fraction 是 ultralytics 8.3.251 已移除的僵尸键（任何 task 都被静默丢弃），
+  // 输入框已全 task 移除，提交统一不传（含旧存档残留值）。
+  out.crop_fraction = undefined
   return out as TrainJobRequest
 }
 
@@ -3243,6 +3317,55 @@ onUnmounted(() => {
 .custom-model-block select {
   width: 100%;
   margin-top: 0.25rem;
+}
+
+/* L2b：自定义权重下拉旁的常驻任务徽标（口径同数据集卡片 TASK_BADGE） */
+.custom-task-badge {
+  display: inline-block;
+  margin-left: 0.5rem;
+  padding: 0.1rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #2c5aa0;
+  background: #eef4fd;
+  border: 1px solid #c3d4f2;
+  border-radius: 999px;
+  vertical-align: middle;
+}
+
+/* L2b：classify 态「显示未识别权重」勾选开关 */
+.unknown-weights-opt {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: fit-content;
+  margin-top: 0.35rem;
+  font-size: 0.78rem;
+  color: #5a6b81;
+  cursor: pointer;
+}
+.unknown-weights-opt input {
+  width: auto;
+}
+
+/* L2b：L2 面板 classify 口径占位文案 / 资源预估灰字 */
+.l2-cls-note {
+  margin-left: 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #8a6d1f;
+  background: #fdf6e3;
+  border: 1px solid #ecd9a0;
+  border-radius: 999px;
+  padding: 0.1rem 0.5rem;
+}
+.res-note-cls {
+  font-size: 0.75rem;
+  color: #8593a6;
+  align-self: center;
+}
+.l2-cls-foot {
+  padding: 0 0.8rem 0.4rem;
 }
 
 .refresh-btn {

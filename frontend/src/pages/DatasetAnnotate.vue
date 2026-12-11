@@ -779,6 +779,14 @@
             :title="clsSealed ? '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件' : '大模型挑出可能放错类别的图，逐张确认后才会改文件'"
             @click="auditOpenPanel"
           >大模型审核</button>
+          <!-- 批次4b：模型预分类入口（与 4a 同区同形；封板禁用；复用同一张复核清单） -->
+          <button
+            type="button"
+            class="toolbar-entry"
+            :disabled="clsSealed"
+            :title="clsSealed ? '该数据集已封板（只读）：不能启动模型预分类，也不会移动任何文件' : '用本地分类权重出建议，逐张复核确认后才会改文件'"
+            @click="auditOpenPrePanel"
+          >模型预分类</button>
           <span class="cls-pos">第 {{ clsActiveItem ? clsActiveIndex + 1 : 0 }} / {{ clsActiveImages.length }} 张</span>
         </div>
 
@@ -786,7 +794,8 @@
              交互照 分类审核_demo_减法版.html；确认是唯一写动作；关闭即重置，重开按 batch_id 恢复） -->
         <section v-if="auditOpen" class="audit-panel" aria-label="页内审核面板">
           <div class="audit-head">
-            <span class="audit-title">大模型审核 · 页内完成</span>
+            <span class="audit-title">{{ isPreMode ? '模型预分类 · 页内完成' : '大模型审核 · 页内完成' }}</span>
+            <span v-if="isPreMode" class="audit-verify-note" :title="'接口 source=' + auditSource + '（本地分类权重单次推理）'">来源：本地模型</span>
             <!-- 教训②：复核方式按接口 verify_mode 实时映射，不写死；未知取值兜底显示原文 -->
             <span v-if="auditVerifyMode" class="audit-verify-note" :title="'接口 verify_mode=' + auditVerifyMode">{{ auditVerifyText }}</span>
             <button type="button" class="audit-close" title="关闭审核面板，继续翻图" @click="auditClosePanel">×</button>
@@ -804,6 +813,25 @@
             <div class="narrow">
               <div class="flow-title"><span class="step-no">①</span>选范围，开局</div>
               <p v-if="auditError && auditScope" class="audit-error">{{ auditError }}</p>
+              <!-- 批次4b：本地预分类的每批次参数（契约 §9，不写全局配置；仅建议=不自动落盘） -->
+              <div v-if="isPreMode" class="pre-cfg">
+                <label class="pre-row">
+                  <span>分类模型版本</span>
+                  <select v-model="modelCfg.preModelId" :disabled="auditScope?.writable === false">
+                    <option value="">请选择已落盘 best.pt 的分类模型</option>
+                    <option v-for="v in preVersions" :key="v.model_id" :value="v.model_id">
+                      {{ v.display_name || v.version || v.model_id }}｜{{ v.classes?.length || 0 }} 类｜{{ v.status }}
+                    </option>
+                  </select>
+                </label>
+                <p v-if="!preVersions.length" class="flow-sub">{{ preVersionsNote || '正在读取分类模型版本…' }}</p>
+                <label class="pre-row">
+                  <span>top1 置信度门槛</span>
+                  <input v-model.number="modelCfg.preTop1Threshold" type="number" min="0" max="1" step="0.05" class="w-input short" />
+                </label>
+                <label class="pre-row inline"><input v-model="modelCfg.preWithTop5" type="checkbox" /> 返回 top5 候选（复核备选下拉）</label>
+                <p class="flow-sub">仅建议模式：本地推理只出建议、绝不自动落盘；不传 only_advice 参数，必须人工确认后才会改文件。本地单次推理，非独立复核。</p>
+              </div>
               <template v-if="auditScope">
                 <div class="split-seg">
                   <label><input v-model="auditSplitTrain" type="checkbox" /> train（{{ auditSplitCount('train') }} 张）</label>
@@ -822,9 +850,9 @@
                     type="button"
                     class="ai-btn audit-ai-btn"
                     :disabled="auditBusy || auditScope.sealed || !auditScope.writable || auditSelectedImageCount === 0"
-                    :title="auditScope.sealed || !auditScope.writable ? '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件' : '提交后在后台完成 AI 归类与复核（' + auditVerifyText + '）'"
+                    :title="auditScope.sealed || !auditScope.writable ? (isPreMode ? '该数据集已封板（只读）：不能启动模型预分类，也不会移动任何文件' : '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件') : (isPreMode ? '提交后在后台用本地分类权重出建议（单次推理，非独立复核）' : '提交后在后台完成 AI 归类与复核（' + auditVerifyText + '）')"
                     @click="auditStart"
-                  >{{ auditBusy ? '提交中…' : '开始审核' }}</button>
+                  >{{ auditBusy ? '提交中…' : (isPreMode ? '开始预分类' : '开始审核') }}</button>
                 </div>
               </template>
               <div v-else class="flow-sub">{{ auditScopeLoading ? '正在读取范围…' : (auditError || '范围数据未加载，关闭面板后重试') }}</div>
@@ -849,7 +877,7 @@
               <div class="table-wrap">
                 <table class="sug">
                   <thead><tr>
-                    <th style="width:26%">图片</th><th>当前类别</th><th>建议类别</th><th>置信度</th><th style="width:9%">排除</th><th style="width:15%">改判</th>
+                    <th style="width:26%">图片</th><th>当前类别</th><th>建议类别</th><th v-if="isPreMode">top1 / top5 置信度</th><th v-else>置信度</th><th style="width:9%">排除</th><th style="width:15%">改判</th>
                   </tr></thead>
                   <tbody>
                     <tr v-for="row in auditMainRows" :key="row.image_id" :class="{ excluded: !!auditExcluded[row.image_id] }">
@@ -863,7 +891,11 @@
                       </td>
                       <td>{{ row.from_class }}</td>
                       <td><span class="tag sug-tag">{{ auditEffective(row) || '—' }}</span></td>
-                      <td><span :class="['tag', 'conf-' + (row.confidence_level || '低')]">{{ row.confidence_level || '—' }}</span></td>
+                      <td v-if="isPreMode" class="pre-conf">
+                        <span :class="['tag', 'conf-' + (row.confidence_level || '低')]">top1 {{ row.confidence ?? '—' }}</span>
+                        <div class="top5-list" :title="auditTop5Text(row)">top5 {{ auditTop5Text(row) }}</div>
+                      </td>
+                      <td v-else><span :class="['tag', 'conf-' + (row.confidence_level || '低')]">{{ row.confidence_level || '—' }}</span></td>
                       <td class="ck"><input v-model="auditExcluded[row.image_id]" type="checkbox" /></td>
                       <td class="sel">
                         <select
@@ -872,7 +904,7 @@
                           @change="auditSetOverride(row, ($event.target as HTMLSelectElement).value)"
                         >
                           <option v-if="!row.suggested_class" value="">—</option>
-                          <option v-for="c in auditCandidateClasses" :key="c" :value="c">{{ c }}</option>
+                          <option v-for="c in auditOverrideOptions(row)" :key="c" :value="c">{{ c }}</option>
                         </select>
                       </td>
                     </tr>
@@ -886,7 +918,7 @@
                 <div class="table-wrap attention-wrap">
                   <table class="sug">
                     <thead><tr>
-                      <th style="width:26%">图片</th><th>当前类别</th><th>建议类别</th><th>置信度</th><th style="width:9%">排除</th><th style="width:15%">改判</th>
+                      <th style="width:26%">图片</th><th>当前类别</th><th>建议类别</th><th v-if="isPreMode">top1 / top5 置信度</th><th v-else>置信度</th><th style="width:9%">排除</th><th style="width:15%">改判</th>
                     </tr></thead>
                     <tbody>
                       <tr v-for="row in auditAttentionRows" :key="row.image_id" :class="{ excluded: !!auditExcluded[row.image_id] }">
@@ -909,7 +941,7 @@
                             @change="auditSetOverride(row, ($event.target as HTMLSelectElement).value)"
                           >
                             <option v-if="!row.suggested_class" value="">—</option>
-                            <option v-for="c in auditCandidateClasses" :key="c" :value="c">{{ c }}</option>
+                            <option v-for="c in auditOverrideOptions(row)" :key="c" :value="c">{{ c }}</option>
                           </select>
                         </td>
                       </tr>
@@ -1284,6 +1316,42 @@
            读写走 GET/POST /sam/config；与检测 qwen_* 完全独立，保存只提交 qwen_classify_* 键） ===== -->
       <template v-if="isClassifyTask">
         <p class="hint">本数据集为<b>分类</b>任务：这里只配置「大模型审核」（qwen_classify_* 独立键），不影响检测/分割/OBB 的 AI 标注配置。保存后立即生效。</p>
+        <!-- 批次4b：本地模型预分类参数（契约 §9：每批次请求参数，不写入 sam_config、不新增全局键） -->
+        <div class="cfg-block cls-cfg-block pre-cfg-block">
+          <span class="cfg-title">模型预分类 · 本地权重（仅建议，不自动落盘）</span>
+          <label class="row">
+            <span>分类模型版本：</span>
+            <select v-model="modelCfg.preModelId" :disabled="clsSealed">
+              <option value="">请选择已落盘 best.pt 的分类模型</option>
+              <option v-for="v in preVersions" :key="v.model_id" :value="v.model_id">
+                {{ v.display_name || v.version || v.model_id }}｜{{ v.classes?.length || 0 }} 类｜{{ v.status }}
+              </option>
+            </select>
+          </label>
+          <p v-if="!preVersions.length" class="hint">{{ preVersionsNote || '正在读取分类模型版本…' }}</p>
+          <label class="row">
+            <span>top1 置信度门槛：</span>
+            <input v-model.number="modelCfg.preTop1Threshold" type="number" min="0" max="1" step="0.05" class="w-input short" :disabled="clsSealed" />
+            <span class="dim">低于门槛标「待人工」，默认不进改动清单</span>
+          </label>
+          <label class="row">
+            <input v-model="modelCfg.preWithTop5" type="checkbox" :disabled="clsSealed" />
+            <span>返回 top5 候选（复核时作备选下拉；关闭时仍返回 top1）</span>
+          </label>
+          <div class="row">
+            <span>作用范围（默认，开局仍可在面板改）：</span>
+            <label><input v-model="modelCfg.preSplitTrain" type="checkbox" :disabled="clsSealed" /> train</label>
+            <label><input v-model="modelCfg.preSplitVal" type="checkbox" :disabled="clsSealed" /> val</label>
+          </div>
+          <div class="row pre-classes">
+            <span>类别：</span>
+            <label v-for="c in clsClassNames" :key="c" class="pre-class-chip">
+              <input v-model="modelCfg.preClasses" type="checkbox" :value="c" :disabled="clsSealed" /> {{ c }}
+            </label>
+          </div>
+          <p class="hint">仅建议模式：本地推理只生成建议、绝不自动落盘；人工复核确认后才会改文件（不使用 only_advice 参数）。这些参数按批次提交，不写入全局配置。</p>
+          <p v-if="clsSealed" class="hint">🔒 该数据集已封板（只读）：不能启动预分类，也不会移动任何文件。</p>
+        </div>
         <div class="cfg-block cls-cfg-block">
           <span class="cfg-title">分类审核 · 开关</span>
           <label class="row">
@@ -1429,6 +1497,8 @@ import {
   confirmClassifyAuditBatch, getClassifyAuditReport, rollbackClassifyAuditBatch,
   resumeClassifyAuditBatch, downloadClassifyAuditReportCsv,
 } from '@/api/classifyAudit'
+// 批次4b：分类模型预分类（独立 API 文件；本地来源字段逐项对齐 P4b 契约，4a 封装零改动）
+import { getClassifyPreModels, startClassifyPreBatch } from '@/api/classifyPre'
 import { showConfirm, showPrompt, showAlert } from '@/composables/useDialog'
 import { downloadFile } from '@/utils/download'
 import { showToast } from '@/utils/toast'
@@ -1507,6 +1577,13 @@ const modelCfg = ref<any>({
   qwen_classify_timeout: null as number | null,
   qwen_classify_mock: false,
   qwen_classify_mock_map_text: '{}',
+  // ---- 批次4b：本地预分类的每批次参数（不写入 sam_config，不新增全局键；契约 §9）----
+  preModelId: '',
+  preTop1Threshold: 0.5,
+  preWithTop5: true,
+  preSplitTrain: true,
+  preSplitVal: false,
+  preClasses: [] as string[],
 })
 // 自动保存（防抖）
 const autoSaveTimer = ref<any>(null)
@@ -4841,6 +4918,11 @@ const openModelCfg = async () => {
     modelCfg.value.qwen_classify_timeout = cfg.qwen_classify_timeout ?? null
     modelCfg.value.qwen_classify_mock = cfg.qwen_classify_mock === true
     modelCfg.value.qwen_classify_mock_map_text = JSON.stringify(cfg.qwen_classify_mock_map || {}, null, 2)
+    // 批次4b：分类版本下拉仅 task=classify 且有 best.pt；不作为全局配置保存
+    if (isClassifyTask.value) {
+      await loadPreVersions()
+      modelCfg.value.preClasses = (modelCfg.value.preClasses || []).filter((c: string) => clsClassNames.value.includes(c))
+    }
     showModelCfg.value = true
   } catch (e: any) {
     if (!e?.__toastShown) showToast('读取 AI 标注配置失败: ' + (e.response?.data?.detail || e.message), 'error', 4000)
@@ -6900,6 +6982,11 @@ const clsOnChangeClass = async (ev: Event) => {
 // 契约：/classify-audit（分类审核_后端契约_20261210.md）。确认是唯一写动作；
 // 确认前不提前改本地状态。关闭面板即重置全部状态（批次已在后台的，重开按 batch_id 恢复）。
 // ==================================================================
+// 批次4b：同一张复核清单接第二个建议来源，4a 默认 qwen 逐字不变
+const auditSource = ref<'qwen' | 'local_classify'>('qwen')
+const isPreMode = computed(() => auditSource.value === 'local_classify')
+const preVersions = ref<any[]>([])
+const preVersionsNote = ref('')
 const auditOpen = ref(false)
 const auditStage = ref<'scope' | 'list' | 'result' | 'report'>('scope')
 const auditScope = ref<any>(null)
@@ -6927,11 +7014,13 @@ const auditTotal = computed(() => Number(auditStatus.value?.total ?? auditRows.v
 const auditDone = computed(() => Number(auditStatus.value?.done ?? 0))
 const auditRunning = computed(() => ['running', 'applying'].includes(String(auditStatus.value?.status || '')))
 // 教训②：复核方式取接口真实 verify_mode（批次状态 > 清单 > scope），文案随取值映射，未知值兜底显示原文
-const auditVerifyMode = computed(() => String(
-  auditStatus.value?.verify_mode || auditSuggestionsMeta.value?.verify_mode || auditScope.value?.verify_mode || ''))
+const auditVerifyMode = computed(() => isPreMode.value
+  ? String(auditStatus.value?.verify_mode || auditSuggestionsMeta.value?.verify_mode || 'local_classify_top1_only')
+  : String(auditStatus.value?.verify_mode || auditSuggestionsMeta.value?.verify_mode || auditScope.value?.verify_mode || ''))
 const AUDIT_VERIFY_TEXT: Record<string, string> = {
   internal_consistency: '复核：同一模型内部一致性检查，非独立复核',
   independent: '复核：独立模型复核',
+  local_classify_top1_only: '复核：本地模型单次推理，非独立复核',
 }
 const auditVerifyText = computed(() => {
   const m = auditVerifyMode.value
@@ -6939,9 +7028,10 @@ const auditVerifyText = computed(() => {
   return AUDIT_VERIFY_TEXT[m] || `复核方式：${m}`
 })
 // 教训⑥：mock 横幅——接口 mock===true 时常驻（scope/进度/清单/报告四处随取值），文案用接口 mock_note
-const auditMock = computed(() =>
-  auditStatus.value?.mock === true || auditSuggestionsMeta.value?.mock === true ||
-  auditReport.value?.mock === true || auditScope.value?.mock === true)
+const auditMock = computed(() => isPreMode.value
+  ? (auditStatus.value?.mock === true || auditSuggestionsMeta.value?.mock === true || auditReport.value?.mock === true)
+  : (auditStatus.value?.mock === true || auditSuggestionsMeta.value?.mock === true ||
+     auditReport.value?.mock === true || auditScope.value?.mock === true))
 const auditMockNote = computed(() => String(
   auditStatus.value?.mock_note || auditSuggestionsMeta.value?.mock_note ||
   auditReport.value?.mock_note || auditScope.value?.mock_note || ''))
@@ -6993,6 +7083,39 @@ const auditSetOverride = (row: any, v: string) => {
   // 选回原建议 = 取消人工改判（与 demo overrides 语义一致）
   if (!v || v === row.suggested_class) delete auditOverrides.value[row.image_id]
   else auditOverrides.value[row.image_id] = v
+}
+// 批次4b：top5 候选只用于复核备选下拉与展示（契约 §5，with_top5=false 时后端返回 []）
+const auditTop5Text = (row: any) => {
+  const list = Array.isArray(row?.top5_candidates) ? row.top5_candidates : []
+  if (!list.length) return '—'
+  return list.map((c: any) => `${c.class} ${c.confidence}`).join(' / ')
+}
+const auditOverrideOptions = (row: any) => {
+  const opts = [...auditCandidateClasses.value]
+  if (isPreMode.value) {
+    for (const c of (Array.isArray(row?.top5_candidates) ? row.top5_candidates : [])) {
+      if (c?.class && !opts.includes(String(c.class))) opts.push(String(c.class))
+    }
+  }
+  return opts
+}
+const loadPreVersions = async () => {
+  preVersionsNote.value = ''
+  try {
+    const res: any = await getClassifyPreModels()
+    preVersions.value = Array.isArray(res?.versions) ? res.versions : []
+    preVersionsNote.value = String(res?.note || '')
+    if (!modelCfg.value.preModelId && preVersions.value.length) {
+      modelCfg.value.preModelId = preVersions.value[0].model_id
+    }
+    if (modelCfg.value.preModelId && !preVersions.value.some((v: any) => v.model_id === modelCfg.value.preModelId)) {
+      modelCfg.value.preModelId = preVersions.value[0]?.model_id || ''
+    }
+  } catch (e: any) {
+    preVersions.value = []
+    const d = e?.response?.data?.detail
+    preVersionsNote.value = typeof d === 'string' && d ? d : '分类模型版本读取失败，请稍后重试'
+  }
 }
 const auditExcNote = (row: any) => String(row?.note || '').trim()
 const auditWillChange = (row: any) => {
@@ -7126,8 +7249,10 @@ const auditPoll = async () => {
     clsAuditPollTimer = setTimeout(auditPoll, 3000)
   }
 }
-const auditOpenPanel = async () => {
+const auditOpenPanelWithSource = async (source: 'qwen' | 'local_classify') => {
   if (clsSealed.value || !clsDatasetId.value) return
+  auditSource.value = source
+  if (isPreMode.value && !preVersions.value.length) await loadPreVersions()
   auditResetState()
   auditOpen.value = true
   auditStage.value = 'scope'
@@ -7136,12 +7261,20 @@ const auditOpenPanel = async () => {
     const sc: any = await getClassifyAuditScope(clsDatasetId.value)
     auditScope.value = sc
     const checked: Record<string, boolean> = {}
-    for (const c of sc.classes || []) checked[c] = true   // 默认全选
+    for (const c of sc.classes || []) {
+      checked[c] = isPreMode.value
+        ? ((modelCfg.value.preClasses || []).length ? modelCfg.value.preClasses.includes(c) : true)
+        : true   // 4a 默认全选逐字不变
+    }
     auditCatChecked.value = checked
-    auditSplitTrain.value = true                          // 默认只勾 train
-    auditSplitVal.value = false
-    // 面板关着时批次仍在后台跑：重开按 batch_id 恢复，不重复开局
-    const lastId = sessionStorage.getItem('classifyAuditLastBatch:' + clsDatasetId.value) || ''
+    // 4a 默认只勾 train；4b 取模型设置里的作用范围默认
+    auditSplitTrain.value = isPreMode.value ? modelCfg.value.preSplitTrain !== false : true
+    auditSplitVal.value = isPreMode.value ? modelCfg.value.preSplitVal === true : false
+    // 面板关着时批次仍在后台跑：重开按 batch_id 恢复，不重复开局（4a/4b 键隔离）
+    const batchKey = isPreMode.value
+      ? 'classifyPreLastBatch:' + clsDatasetId.value
+      : 'classifyAuditLastBatch:' + clsDatasetId.value
+    const lastId = sessionStorage.getItem(batchKey) || ''
     if (lastId) {
       try {
         const st: any = await getClassifyAuditBatch(lastId)
@@ -7180,6 +7313,9 @@ const auditOpenPanel = async () => {
     auditScopeLoading.value = false
   }
 }
+// 模板入口：4a 按钮仍调原函数（默认 qwen），预分类按钮显式切到 local_classify
+const auditOpenPanel = () => auditOpenPanelWithSource('qwen')
+const auditOpenPrePanel = () => auditOpenPanelWithSource('local_classify')
 const auditClosePanel = () => {
   auditOpen.value = false
   auditResetState()
@@ -7188,7 +7324,9 @@ const auditStart = async () => {
   const sc = auditScope.value
   if (!sc || auditBusy.value) return
   if (sc.sealed || !sc.writable) {
-    auditError.value = '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件'
+    auditError.value = isPreMode.value
+      ? '该数据集已封板（只读）：不能启动模型预分类，也不会移动任何文件'
+      : '该数据集已封板（只读）：不能启动大模型审核，也不会移动任何文件'
     return
   }
   const splits = [
@@ -7200,17 +7338,43 @@ const auditStart = async () => {
     auditError.value = '请至少勾选一个有图片的类别'
     return
   }
+  if (isPreMode.value) {
+    if (!modelCfg.value.preModelId) {
+      auditError.value = '本地预分类必须选择分类模型版本（model_id）'
+      return
+    }
+    const th = Number(modelCfg.value.preTop1Threshold)
+    if (!Number.isFinite(th) || th < 0 || th > 1) {
+      auditError.value = 'top1_threshold 必须是 0~1 的数字'
+      return
+    }
+  }
   auditBusy.value = true
   auditError.value = ''
   try {
-    const res: any = await startClassifyAuditBatch({
-      task_id: currentTask.value || sc.task_id || '',
-      dataset_id: clsDatasetId.value,
-      classes: auditSelectedClasses.value,   // 全选也显式传，避免后端按全目录取
-      splits,
-    })
+    // 4a 请求逐字不变；4b 走独立 API 封装，字段按契约（不传 only_advice / concurrency）
+    const res: any = isPreMode.value
+      ? await startClassifyPreBatch({
+          task_id: currentTask.value || sc.task_id || '',
+          dataset_id: clsDatasetId.value,
+          classes: auditSelectedClasses.value,
+          splits,
+          source: 'local_classify',
+          model_id: modelCfg.value.preModelId,
+          top1_threshold: Number(modelCfg.value.preTop1Threshold),
+          with_top5: !!modelCfg.value.preWithTop5,
+        })
+      : await startClassifyAuditBatch({
+          task_id: currentTask.value || sc.task_id || '',
+          dataset_id: clsDatasetId.value,
+          classes: auditSelectedClasses.value,   // 全选也显式传，避免后端按全目录取
+          splits,
+        })
     clsAuditBatchId.value = res.batch_id
-    sessionStorage.setItem('classifyAuditLastBatch:' + clsDatasetId.value, res.batch_id)
+    const batchKey = isPreMode.value
+      ? 'classifyPreLastBatch:' + clsDatasetId.value
+      : 'classifyAuditLastBatch:' + clsDatasetId.value
+    sessionStorage.setItem(batchKey, res.batch_id)
     auditApplyStatus(res)
     auditRows.value = []
     auditExcluded.value = {}
@@ -9183,6 +9347,15 @@ button.shape-note:hover {
 .audit-panel .audit-export-btn { margin-left: auto; background: #fff; color: #8e44ad; border: 1px solid #8e44ad; padding: 0.3rem 0.8rem; border-radius: 4px; cursor: pointer; font-size: 0.82rem; white-space: nowrap; }
 .audit-panel .audit-export-btn:hover:not(:disabled) { background: #f2e8f8; }
 .audit-panel .audit-export-btn:disabled { color: #95a5a6; border-color: #95a5a6; cursor: not-allowed; }
+/* 批次4b：预分类参数与 top1/top5 展示（4a 模式不渲染这些节点） */
+.audit-panel .pre-cfg { display: flex; flex-direction: column; gap: 0.45rem; margin-bottom: 0.8rem; padding: 0.6rem 0.75rem; background: #f4f8ff; border: 1px solid #cfe0f7; border-radius: 6px; }
+.audit-panel .pre-row { display: flex; align-items: center; gap: 0.6rem; font-size: 0.84rem; color: #3f536b; }
+.audit-panel .pre-row.inline { font-size: 0.82rem; }
+.audit-panel .pre-row select { min-width: 260px; padding: 0.3rem 0.4rem; font-size: 0.82rem; }
+.audit-panel td.pre-conf { min-width: 210px; }
+.audit-panel .top5-list { margin-top: 0.2rem; font-size: 0.68rem; color: #7f8c8d; max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cls-cfg-block.pre-cfg-block .pre-classes { flex-wrap: wrap; gap: 0.5rem; }
+.cls-cfg-block.pre-cfg-block .pre-class-chip { display: inline-flex; align-items: center; gap: 0.2rem; font-size: 0.82rem; color: #3f536b; }
 /* 批次4a：分类配置区（弹窗内高级折叠） */
 .cls-cfg-advanced > summary { cursor: pointer; font-size: 13px; color: #333; user-select: none; }
 .cls-cfg-advanced .hint { margin: 6px 0; }

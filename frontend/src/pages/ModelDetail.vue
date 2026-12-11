@@ -31,7 +31,12 @@
           <button class="ghost small" @click="editDescOpen = !editDescOpen">
             {{ editDescOpen ? '收起' : '编辑简介' }}
           </button>
-          <button class="ghost small" @click="openLabelModal">管理标签</button>
+          <button
+            v-if="!isPureClassifyLibrary"
+            class="ghost small"
+            :title="hasDetectLibraryData ? '检测标签空间：用于检测标注/训练的标签字典，不是分类类别（分类类别以数据集目录为准）' : undefined"
+            @click="openLabelModal"
+          >管理标签</button>
         </div>
         <div v-if="editDescOpen" class="wk-edit-desc">
           <textarea v-model="descDraft" rows="3" placeholder="描述该算法库的业务场景、识别要求等"></textarea>
@@ -81,8 +86,15 @@
             <div class="ov-label">算法架构</div>
             <div class="ov-value">{{ archLabel || '—' }}</div>
           </div>
-          <div class="ov-card">
-            <div class="ov-label">标签体系（{{ labelsDict.labels?.length || 0 }} 类）</div>
+          <div class="ov-card" v-if="!isPureClassifyLibrary">
+            <div class="ov-label">
+              标签体系（{{ labelsDict.labels?.length || 0 }} 类）
+              <small
+                v-if="hasDetectLibraryData"
+                class="ov-detect-note"
+                title="检测标签空间：本库含检测/分割等非分类数据，此字典是检测标注的标签空间，不是分类类别（分类类别以数据集目录为准）"
+              >检测标签空间</small>
+            </div>
             <div class="ov-tags" v-if="labelsDict.labels?.length">
               <span v-for="l in labelsDict.labels" :key="l.index" class="ov-tag">
                 {{ l.chinese_name || l.english_code }} <small class="ov-tag-sub">({{ l.index }}·{{ l.english_code }})</small>
@@ -926,6 +938,38 @@ function fmtPct(v: number | null | undefined): string {
 }
 // 分类模型判定：仅 task=classify 走 top1/top5 分支，其余类型保持原 mAP 展示逻辑
 const isClassify = (v: any) => String(v?.task || v?.model_info?.task || '').trim().toLowerCase() === 'classify'
+
+// ===== L2a：纯分类库隐藏标签展示（用户拍板选项 a，K14 §1.3） =====
+// 库级判定按「库内是否存在非 classify 的数据集/模型版本」，不能只看最新版本 task：
+// q2lib 这类混合库（检测集在用库根 obj 字典 + 分类版本）必须保留标签展示。
+const dsTaskOf = (d: any) => String(d?.task || d?.dataset_info?.task || '').trim().toLowerCase()
+// 非 classify 的已知 task（含 segment/obb/detect 等）；task 缺失不视为非分类证据
+const hasNonClassify = (items: any[], taskOf: (x: any) => string) =>
+  items.some((x: any) => { const t = taskOf(x); return !!t && t !== 'classify' })
+const libraryNonClassifyData = computed(() => {
+  const rootId = String(libraryRoot.value?.model_id || modelId)
+  const rootRec: any = allModels.value.find((x: any) => x.model_id === rootId) || model.value
+  // 本库数据集（后端按库根聚合）+ 全量列表兜底按 library_root_id/model_id 归属过滤
+  const libDs = [
+    ...datasetsView.value,
+    ...allDatasets.value.filter((d: any) => String(d?.library_root_id || d?.model_id || '') === rootId),
+  ]
+  // 本库模型版本（versions 已按库根聚合）+ 库根记录自身
+  const libModels = [...versions.value, rootRec].filter(Boolean)
+  return hasNonClassify(libDs, dsTaskOf) || hasNonClassify(libModels, (m: any) => String(m?.task || m?.model_info?.task || '').trim().toLowerCase())
+})
+// 存在任一 classify 数据集/版本（用于区分「纯分类」与「无任何分类证据」）
+const libraryHasClassifyData = computed(() => {
+  const rootId = String(libraryRoot.value?.model_id || modelId)
+  const ds = [...datasetsView.value, ...allDatasets.value.filter((d: any) => String(d?.library_root_id || d?.model_id || '') === rootId)]
+  return ds.some((d: any) => dsTaskOf(d) === 'classify')
+    || versions.value.some((v: any) => isClassify(v))
+    || dsTaskOf(model.value) === 'classify' || isClassify(model.value)
+})
+// 纯分类库 = 有 classify 证据且无任何非 classify 数据集/版本；数据不足时保守展示（不隐藏）
+const isPureClassifyLibrary = computed(() => libraryHasClassifyData.value && !libraryNonClassifyData.value)
+// 混合库（同时含分类与非分类数据）：标签体系处标注「检测标签空间」，避免误读成分类类别
+const hasDetectLibraryData = computed(() => libraryNonClassifyData.value && libraryHasClassifyData.value)
 // 分类指标百分比：0.81818→81.8%，1.0→100%（去掉无意义的 .0）
 const fmtClassifyPct = (v: any) => (v == null ? '—' : `${Math.round(Number(v) * 1000) / 10}%`)
 
@@ -2106,6 +2150,8 @@ onMounted(async () => {
 .ov-tags { display: flex; flex-wrap: wrap; gap: 5px; }
 .ov-tag { font-size: 0.72rem; background: #eef4ff; color: #2c6ec5; padding: 2px 8px; border-radius: 10px; }
 .ov-tag-sub { color: #7f8c8d; font-size: 11px; margin-left: 4px; }
+/* L2a 混合库：标签体系旁的「检测标签空间」灰字说明 */
+.ov-detect-note { color: #8a6d1b; background: #f6efdd; border-radius: 8px; padding: 1px 6px; margin-left: 6px; font-weight: 500; cursor: help; }
 .mt4 { margin-top: 8px; }
 
 /* ===== 数据集管理 ===== */

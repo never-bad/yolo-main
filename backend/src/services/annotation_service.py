@@ -37,12 +37,20 @@ _ANN_CACHE_TTL = 3.0           # 秒；兜底用，主要靠签名
 _ANN_CACHE_MAX_KEYS = 8        # 只缓存最近用过的几个数据集，避免内存无界增长
 
 
-def live_classes(snapshot_classes: list, model_id: str) -> list:
+def live_classes(snapshot_classes: list, model_id: str, task: str = "") -> list:
     """算法库标签字典实时类别覆盖数据集/任务快照（#6 标签不同步）。
 
     库侧新增/改名标签后，无需重新准备数据集或重建标注任务：读取时按 index 合并。
     不落盘、不迁移存量数据；无归属模型或字典为空时原样返回快照（行为与改动前一致）。
+
+    L2c classify 守卫：task="classify" 时跳过库字典合并，原样返回快照。
+    分类类别真值 = 磁盘目录/封板 names，库根字典是检测标签空间（如 obj），
+    按 B-52 尾部追加会把幽灵类别混进分类任务快照与读接口。
+    守卫放在本函数入口（所有合并调用点的唯一汇合处），调用方传入 task 即生效；
+    task 缺省 ""（未知）→ 走原合并逻辑，检测/分割/OBB 语义零改动。
     """
+    if task == "classify":
+        return [str(c) for c in (snapshot_classes or [])]
     try:
         return merge_classes_with_model(snapshot_classes or [], model_class_names(model_id or ""))
     except Exception as e:
@@ -1064,7 +1072,15 @@ class AnnotationService:
         except Exception:
             pass
 
-        auto_classes = live_classes(auto_classes, model_id)
+        # L2c：classify 任务跳过库字典合并（类别真值=磁盘目录/封板 names，
+        # 库根检测字典 obj 不得混入分类快照）；其余 task 合并语义不变
+        ds_task = dataset_task(dataset_dir)
+        if ds_task == "classify":
+            # 建任务快照同样以磁盘目录为准（meta.classes 缺失/被污染时兜正）
+            auto_classes = (self._classify_disk_classes(dataset_dir)
+                            or [str(c) for c in auto_classes])
+        else:
+            auto_classes = live_classes(auto_classes, model_id)
         manual = classes or []
         return model_id, auto_classes + [c for c in manual if c not in auto_classes]
 
@@ -1094,6 +1110,27 @@ class AnnotationService:
             "imported_annotations": loaded_count,
             "classes": task_classes
         }
+
+    def _classify_disk_classes(self, dataset_dir: Path) -> list:
+        """L2c：分类数据集的磁盘类别真值 = train|val|test 下直接子目录名（去重保序）。
+
+        跳过保留目录（images/labels/previews…）、隐藏目录与 __MACOSX，口径与
+        _collect_classify_images 一致。读不到任何类别目录返回 []（调用方退快照）。
+        """
+        from src.services.dataset_service import DatasetService, _CLASSIFY_RESERVED_DIRS
+
+        seen, out = set(), []
+        for split in ("train", "val", "test"):
+            split_dir = dataset_dir / split
+            if not split_dir.is_dir():
+                continue
+            for class_dir in DatasetService._iter_classify_subdirs(split_dir):
+                nm = class_dir.name
+                if nm.lower() in _CLASSIFY_RESERVED_DIRS or nm in seen:
+                    continue
+                seen.add(nm)
+                out.append(nm)
+        return out
 
     def _collect_classify_images(self, dataset_dir: Path) -> list:
         """枚举分类数据集的图片：返回 [(图片路径, 类别名), ...]。
@@ -1359,15 +1396,30 @@ class AnnotationService:
                 )
                 unique_items.append(item)
             
+            ds_task = dataset_task(self.datasets_dir / dataset_id)
+            snap_classes = task_meta.get("classes") or []
+            if ds_task == "classify":
+                # L2c：classify 类别真值 = 磁盘目录（train/<类>/），既跳过库字典合并，
+                # 也不透出存量快照里被污染的幽灵类别（obj）；目录读不到时退快照并
+                # 剔除 items.class_name（建任务时同样来自磁盘目录）之外的幽灵类别。
+                # 只改实时读，task.json 落盘值不动（存量清洗待用户单独拍板）。
+                disk_classes = self._classify_disk_classes(self.datasets_dir / dataset_id)
+                if not disk_classes:
+                    known = {it.get("class_name") for it in task_meta.get("items") or []
+                             if it.get("class_name")}
+                    disk_classes = [str(c) for c in snap_classes if str(c) in known]
+                view_classes = disk_classes or [str(c) for c in snap_classes]
+            else:
+                view_classes = live_classes(snap_classes, task_meta.get("model_id") or "")
             return {
                 "items": unique_items,
                 # 类别下拉跟随算法库标签字典实时值（#6），不落盘、不改任务快照
-                "classes": live_classes(task_meta.get("classes") or [], task_meta.get("model_id") or ""),
+                "classes": view_classes,
                 "dataset_id": task_meta.get("dataset_id", ""),
                 "model_id": task_meta.get("model_id", ""),
                 "imported_annotations": task_meta.get("imported_annotations", 0),
                 # B-64：透传数据集任务类型（唯一判据 dataset_task），审核台按类型决定是否画/编辑旋转框
-                "task": dataset_task(self.datasets_dir / dataset_id)
+                "task": ds_task
             }
         
         return await asyncio.to_thread(_get_task_items_sync)
@@ -1428,7 +1480,19 @@ class AnnotationService:
                 except Exception:
                     annotation = {}
             # 类别清单跟随算法库（#6）：下拉框与框下标必须同源，否则前端渲染错位
-            view_classes = live_classes(task_meta.get("classes") or [], task_meta.get("model_id") or "")
+            # L2c：classify 跳过库字典合并，与 items 接口同口径取磁盘目录真值
+            # （分类无框无下标语义；库根检测字典 obj 与存量污染快照均不透出）
+            ds_task = dataset_task(self.datasets_dir / dataset_id)
+            snap_classes = task_meta.get("classes") or []
+            if ds_task == "classify":
+                disk_classes = self._classify_disk_classes(self.datasets_dir / dataset_id)
+                if not disk_classes:
+                    known = {it.get("class_name") for it in task_meta.get("items") or []
+                             if it.get("class_name")}
+                    disk_classes = [str(c) for c in snap_classes if str(c) in known]
+                view_classes = disk_classes or [str(c) for c in snap_classes]
+            else:
+                view_classes = live_classes(snap_classes, task_meta.get("model_id") or "")
             boxes = annotation.get("boxes", [])
             # JSON 落盘 class_id 为英文名，响应层映射回任务类别下标（前端渲染用）
             boxes = self._boxes_for_view(boxes, view_classes)
@@ -1465,7 +1529,7 @@ class AnnotationService:
                 "audit_meta": audit_meta or None,
                 "classes": view_classes,
                 # B-64：透传数据集任务类型（唯一判据 dataset_task），单图载入时兜底判定旋转框能力
-                "task": dataset_task(self.datasets_dir / dataset_id)
+                "task": ds_task
             }
         
         return await asyncio.to_thread(_get_image_annotation_sync)

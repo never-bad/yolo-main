@@ -15,12 +15,14 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 from typing import List, Optional
 
-from src.services.classify_audit_service import ClassifyAuditService
+from src.services.classify_pre_service import PreclassifyService
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/classify-audit", tags=["classify-audit"])
-service = ClassifyAuditService()
+# 批次4b：本地预分类是 4a 骨架的第二个建议来源。PreclassifyService 继承
+# ClassifyAuditService，source 缺省 qwen 时全部回落到 4a 原实现，4a 行为逐字不变。
+service = PreclassifyService()
 
 
 class StartRequest(BaseModel):
@@ -30,6 +32,11 @@ class StartRequest(BaseModel):
     splits: Optional[List[str]] = None       # 缺省=["train"]
     concurrency: Optional[int] = 16
     only_advice: Optional[bool] = False      # 高级：仅生成建议，不允许确认应用
+    # 批次4b 新增（全可选，缺省 qwen = 4a 原行为）：
+    source: Optional[str] = "qwen"           # qwen | local_classify
+    model_id: Optional[str] = ""             # local_classify 必填，须在 classify-models 列表内
+    top1_threshold: Optional[float] = 0.5    # top1 置信度门限，低于此值标「待人工」
+    with_top5: Optional[bool] = True         # top5 候选开关（复核备选下拉）
 
 
 class ConfirmChange(BaseModel):
@@ -61,6 +68,15 @@ def _bad(e: BaseException):
     return HTTPException(500, "服务内部异常，请稍后重试；若持续出现请联系管理员查看服务端日志")
 
 
+@router.get("/classify-models")
+async def classify_models():
+    """批次4b：分类版本下拉。只列 task=classify 且 weights/best.pt 存在的版本（不改 /sam/trained-versions）。"""
+    try:
+        return service.list_classify_models()
+    except BaseException as e:  # noqa: BLE001
+        raise _bad(e)
+
+
 @router.get("/datasets/{dataset_id}/scope")
 async def get_scope(dataset_id: str):
     """开局范围信息：类别目录、各 split 张数、封板状态、val 警告、类别别名解析。"""
@@ -77,6 +93,9 @@ async def start_batch(request: StartRequest):
         return await service.start(
             request.task_id, request.dataset_id, request.classes,
             request.splits or ["train"], request.concurrency, bool(request.only_advice),
+            request.source or "qwen", request.model_id or "",
+            request.top1_threshold if request.top1_threshold is not None else 0.5,
+            request.with_top5 if request.with_top5 is not None else True,
         )
     except BaseException as e:  # noqa: BLE001
         raise _bad(e)

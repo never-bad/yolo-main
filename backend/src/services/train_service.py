@@ -242,6 +242,30 @@ class TrainService:
             "tiers": tiers,
         }
 
+    @staticmethod
+    def _classify_suggest_epochs(image_count: int, cuda_ok: bool) -> int:
+        """L2c：分类微调轮数公式（数据量反比，钳制 [10,100]）。
+
+        GPU：n<300 → 100；300≤n<1200 → 60；1200≤n<3000 → 40；n≥3000 → 20。
+        CPU：以上各档减半（50/30/20/10），无 GPU 训练慢，控制在可接受机时。
+        n 读不到（=0）→ GPU 50 / CPU 20。patience=50 早停兜底过拟合。
+        与检测黄金公式（Max(300, 500000/n)，上限 1000）完全不同：分类头收敛快，
+        10~100 轮是分类微调常规区间（K14 §3.3）。
+        """
+        n = image_count
+        if n <= 0:
+            tiers = (50, 20)
+        elif n < 300:
+            tiers = (100, 50)
+        elif n < 1200:
+            tiers = (60, 30)
+        elif n < 3000:
+            tiers = (40, 20)
+        else:
+            tiers = (20, 10)
+        ep = tiers[0] if cuda_ok else tiers[1]
+        return max(10, min(100, ep))
+
     async def suggest_params(self, dataset_id: str, version: str = "v1",
                              base_model_id: str = None, model_name: str = None) -> dict:
         """根据当前硬件（GPU显存）与数据集规模，自动推荐训练参数。
@@ -249,6 +273,8 @@ class TrainService:
         推荐范围：epochs / imgsz / batch（基础）+ lr0 / optimizer / weight_decay / patience（高级）。
         - 新手可直接使用推荐值；专家可在此基础上手动微调。
         - 微调模式（base_model_id）会自动降低学习率、缩短早停轮数。
+        - L2c：数据集 task=classify 时走分类分支（imgsz=224、epochs≤100、
+          不套检测黄金公式）；detect/segment/obb 逐字段与改前一致。
         """
         # ---------- 1. 硬件信息 ----------
         device_info = {"type": "cpu", "name": "CPU", "vram_gb": 0}
@@ -268,6 +294,10 @@ class TrainService:
             cuda_ok = False
 
         # ---------- 2. 数据集统计 ----------
+        # L2c：任务类型判据与训练链同源（meta.json task 优先、data.yaml 兜底、缺省 detect）
+        from src.services.annotation_service import dataset_task
+        ds_task = await asyncio.to_thread(dataset_task, self.datasets_dir / dataset_id)
+        is_classify = ds_task == "classify"
         image_count = 0
         class_count = 0
         yaml_path = self._resolve_dataset_yaml(dataset_id, version)
@@ -296,9 +326,16 @@ class TrainService:
         else:
             batch, imgsz = 32, 512
 
+        if is_classify:
+            # L2c 分类分支：imgsz=224（分类官方默认，RandomResizedCrop 尺寸；
+            # 512/640 是检测假设，算力约 5 倍且小数据易过拟合细节噪声）。
+            # epochs 按数据量在 [10,100] 收敛（公式见 _classify_suggest_epochs）；
+            # batch/lr0/optimizer 等沿用下方通用逻辑。
+            imgsz = 224
+            epochs = self._classify_suggest_epochs(image_count, cuda_ok)
         # 训练轮数随数据量反比：数据少多轮、数据多少轮；
         # CPU 环境自动调低轮数（无 GPU 时训练慢，200 轮耗时不可接受），有 GPU 才给足轮数
-        if image_count > 0:
+        elif image_count > 0:
             if cuda_ok:
                 if image_count < 300:
                     epochs = 200
@@ -326,8 +363,12 @@ class TrainService:
 
         # 黄金参数（2.2，训练模块规范 §3.1）：GPU 环境按公式计算，
         # 覆盖批次/学习率/轮数推荐（CPU 不套公式——300 轮在 CPU 上不可用）
+        # L2c：classify 不套检测黄金公式（Batch 系数按检测@640 标定、
+        # Epochs=Max(300,500000/n) 对分类严重过量），golden 保持 None，
+        # batch=32/lr0=0.01 走通用起点；前端资源预估锚点仍是检测口径，
+        # 在 reason 文案里标注（响应字段集合不变，不新增口径字段）。
         golden = None
-        if cuda_ok:
+        if cuda_ok and not is_classify:
             golden = self._golden_params(
                 device_info["vram_gb"],
                 model_name or "yolov8n.pt",
@@ -347,7 +388,8 @@ class TrainService:
                 lr0 = 0.001
             optimizer = "AdamW"
             patience = max(20, patience // 2)
-            epochs = max(30, epochs // 2)
+            # L2c：classify 微调下限 10（检测下限 30 是检测口径）；上限仍 ≤100
+            epochs = max(10 if is_classify else 30, epochs // 2)
 
         params = {
             "epochs": epochs,
@@ -369,6 +411,13 @@ class TrainService:
             _f = golden["formulas"]
             golden_hint = (
                 f"；【黄金参数 L2 推荐】{_f['batch']}；{_f['lr']}；{_f['epochs']}"
+            )
+        if is_classify:
+            # L2c：分类口径标注（不加响应字段，写进既有 reason 文案）。
+            # 前端资源预估的显存/耗时锚点按检测@640 标定，对分类仅供参考。
+            golden_hint += (
+                "；【分类任务】imgsz=224 为分类惯例尺寸，epochs 按数据量收敛在 10~100"
+                "（不套检测黄金公式）；显存/耗时预估锚点为检测口径，仅供参考"
             )
         reason = (
             f"检测到 {device_info['name']}"
