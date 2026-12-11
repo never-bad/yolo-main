@@ -100,7 +100,15 @@
                 <span v-if="model.classes?.length" class="d-classes">{{ model.classes.length }} 类</span>
               </td>
               <td class="cell-map">
-                <template v-if="model.gatekeeper?.new_metrics?.mAP50_95 != null">
+                <!-- 分类模型（task=classify）：显示 top1/top5，替代检测口径的空指标位 -->
+                <template v-if="isClassify(model)">
+                  <template v-if="model.classify_metrics">
+                    <b :title="classifyTopTitle(model)">{{ classifyTopText(model) }}</b><small class="map-lab"> top1/top5·{{ classifyTopScope(model) }}</small>
+                  </template>
+                  <span v-else class="dim">—</span>
+                </template>
+                <!-- 检测/分割/OBB 等：原 mAP 显示逻辑逐字保留 -->
+                <template v-else-if="model.gatekeeper?.new_metrics?.mAP50_95 != null">
                   <b>{{ modelMapText(model) }}</b><small class="map-lab"> mAP50-95</small>
                 </template>
                 <span v-else class="dim">—</span>
@@ -341,6 +349,33 @@
                 <tr><td>训练轮数</td><td>{{ detailModel?.epochs || '-' }}</td></tr>
                 <tr v-if="detailModel?.file_size_mb"><td>模型大小</td><td>{{ detailModel.file_size_mb }} MB</td></tr>
               </table>
+            </div>
+
+            <!-- 分类模型指标：top1/top5（训练最优轮 + 守门员 val 两种口径）；检测等类型无 classify_metrics，整块不渲染 -->
+            <div v-if="detailModel?.classify_metrics" class="detail-section cls-metrics-section">
+              <h4>🎯 分类指标（top1 / top5）</h4>
+              <div class="cls-metric-grid">
+                <div v-if="detailModel.classify_metrics.accuracy_top1_train != null" class="cls-metric">
+                  <span class="cm-label">top1 · 训练最优轮</span>
+                  <b>{{ fmtClassifyPct(detailModel.classify_metrics.accuracy_top1_train) }}</b>
+                </div>
+                <div v-if="detailModel.classify_metrics.accuracy_top5_train != null" class="cls-metric">
+                  <span class="cm-label">top5 · 训练最优轮</span>
+                  <b>{{ fmtClassifyPct(detailModel.classify_metrics.accuracy_top5_train) }}</b>
+                </div>
+                <div v-if="detailModel.classify_metrics.accuracy_top1_val != null" class="cls-metric">
+                  <span class="cm-label">top1 · 守门员 val</span>
+                  <b>{{ fmtClassifyPct(detailModel.classify_metrics.accuracy_top1_val) }}</b>
+                </div>
+                <div v-if="detailModel.classify_metrics.accuracy_top5_val != null" class="cls-metric">
+                  <span class="cm-label">top5 · 守门员 val</span>
+                  <b>{{ fmtClassifyPct(detailModel.classify_metrics.accuracy_top5_val) }}</b>
+                </div>
+              </div>
+              <div class="cls-metric-src">
+                <div v-if="detailModel.classify_metrics.train_source">训练口径：{{ detailModel.classify_metrics.train_source }}</div>
+                <div v-if="detailModel.classify_metrics.val_source">val 口径：{{ detailModel.classify_metrics.val_source }}</div>
+              </div>
             </div>
 
             <!-- 守门员评估报告 -->
@@ -620,6 +655,37 @@ const modelArch = (m: any) => {
 const modelMapText = (m: any) => {
   const v = m?.gatekeeper?.new_metrics?.mAP50_95
   return v == null ? '—' : (v * 100).toFixed(1) + '%'
+}
+// 分类模型判定：仅 task=classify 走 top1/top5 分支，其余类型（检测/分割/OBB/task 缺失）走原 mAP 分支
+const isClassify = (m: any) => String(m?.task || m?.model_info?.task || '').trim().toLowerCase() === 'classify'
+// top1/top5 百分比：0.81818→81.8%，1.0→100%（去掉无意义的 .0）
+const fmtClassifyPct = (v: any) => (v == null ? '—' : `${Math.round(Number(v) * 1000) / 10}%`)
+// 列表卡片文案：核心指标优先训练最优轮口径，缺该口径才回退 val 口径
+const classifyTopText = (m: any) => {
+  const cm = m?.classify_metrics
+  if (!cm) return '—'
+  const t1 = cm.accuracy_top1_train ?? cm.accuracy_top1_val
+  const t5 = cm.accuracy_top5_train ?? cm.accuracy_top5_val
+  return `top1 ${fmtClassifyPct(t1)} / top5 ${fmtClassifyPct(t5)}`
+}
+// 列表卡片口径标注：实际展示的那一组数值来自训练最优轮还是守门员 val
+const classifyTopScope = (m: any) => {
+  const cm = m?.classify_metrics
+  if (!cm) return ''
+  return cm.accuracy_top1_train != null && cm.accuracy_top5_train != null ? '训练' : 'val'
+}
+// hover 提示：两口径完整数值 + 后端 source 说明，避免列宽挤占
+const classifyTopTitle = (m: any) => {
+  const cm = m?.classify_metrics
+  if (!cm) return ''
+  const lines: string[] = []
+  if (cm.accuracy_top1_train != null) {
+    lines.push(`训练最优轮 top1 ${fmtClassifyPct(cm.accuracy_top1_train)} / top5 ${fmtClassifyPct(cm.accuracy_top5_train)}（${cm.train_source || 'training.final_metrics'}）`)
+  }
+  if (cm.accuracy_top1_val != null) {
+    lines.push(`守门员 val top1 ${fmtClassifyPct(cm.accuracy_top1_val)} / top5 ${fmtClassifyPct(cm.accuracy_top5_val)}（${cm.val_source || 'gatekeeper.new_metrics'}）`)
+  }
+  return lines.join('\n')
 }
 const modelDatasetText = (m: any) => m?.lineage?.dataset_id || '—'
 // 超参摘要：Epochs / Batch / Size（列表字段缺失时兜底 training_metrics.job_config）
@@ -1992,6 +2058,36 @@ const doRollbackMerge = async (logIndex: number) => {
 
 .detail-section {
   margin-bottom: 1.5rem;
+}
+
+/* 分类模型 top1/top5 指标区（仅 task=classify 渲染） */
+.cls-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem;
+}
+.cls-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid #e3e9ef;
+  border-radius: 6px;
+  background: #f7fafc;
+}
+.cls-metric .cm-label {
+  font-size: 0.78rem;
+  color: #7f8c8d;
+}
+.cls-metric b {
+  font-size: 1.25rem;
+  color: #2c3e50;
+}
+.cls-metric-src {
+  margin-top: 0.6rem;
+  font-size: 0.76rem;
+  line-height: 1.6;
+  color: #7f8c8d;
 }
 
 .detail-section h4 {

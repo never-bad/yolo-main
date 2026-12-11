@@ -105,6 +105,38 @@ def _sanitize_for_json(obj):
     return obj
 
 
+def _classify_metrics_of(meta, final_metrics=None):
+    """批次4b1：仅为 task=classify 模型构造带口径标注的 top1/top5 视图。
+
+    字段命名与训练契约 final_metrics 的 accuracy_top1/accuracy_top5 对齐，
+    用 _val / _train 后缀区分口径 + *_source 明确数据来源，前端无需猜测。
+    只返回磁盘/接口真实存在的数据：缺哪个口径就不写对应字段（绝不编造）。
+    非 classify 模型不会走到这里，故检测/分割/OBB 返回结构逐字不变。
+    """
+    out = {}
+    # val 口径：守门员评估，落盘在 model.json -> gatekeeper.new_metrics
+    gk = meta.get("gatekeeper") or {}
+    val = gk.get("new_metrics") or {}
+    if isinstance(val, dict):
+        t1, t5 = val.get("accuracy_top1"), val.get("accuracy_top5")
+        if isinstance(t1, (int, float)) and not isinstance(t1, bool):
+            out["accuracy_top1_val"] = t1
+        if isinstance(t5, (int, float)) and not isinstance(t5, bool):
+            out["accuracy_top5_val"] = t5
+        if "accuracy_top1_val" in out or "accuracy_top5_val" in out:
+            out["val_source"] = "gatekeeper.new_metrics(split=val, round4)"
+    # 训练口径：results.csv 最优轮 final_metrics（fitness=(top1+top5)/2）
+    if isinstance(final_metrics, dict):
+        t1, t5 = final_metrics.get("accuracy_top1"), final_metrics.get("accuracy_top5")
+        if isinstance(t1, (int, float)) and not isinstance(t1, bool):
+            out["accuracy_top1_train"] = t1
+        if isinstance(t5, (int, float)) and not isinstance(t5, bool):
+            out["accuracy_top5_train"] = t5
+        if "accuracy_top1_train" in out or "accuracy_top5_train" in out:
+            out["train_source"] = "training.final_metrics(results.csv best epoch)"
+    return out or None
+
+
 class ModelService:
     def __init__(self):
         self.registry_dir = settings.REGISTRY_DIR
@@ -231,6 +263,22 @@ class ModelService:
             return models
 
         models = await asyncio.to_thread(_list_models_sync)
+
+        # 批次4b1：仅为 task=classify 模型补充带口径的 top1/top5 视图。
+        # 非 classify（含 task 缺失/未知）的路径不进入此循环体，返回项逐字不变。
+        for m in models:
+            if m.get("task") != "classify":
+                continue
+            train_fm = None
+            job_id = m.get("job_id")
+            if job_id:
+                tm = await self._load_training_metrics(job_id)
+                if tm and isinstance(tm.get("training_history"), dict):
+                    train_fm = tm["training_history"].get("final_metrics")
+            cm = _classify_metrics_of(m, train_fm)
+            if cm:
+                m["classify_metrics"] = cm
+
         return {"models": sorted(models, key=lambda x: (x.get("dataset_count", 0), x.get("created_at", "")), reverse=True)}
     
     async def get_model(self, model_id: str):
@@ -286,7 +334,19 @@ class ModelService:
                 training_metrics = stored
         if training_metrics:
             model_meta["training_metrics"] = training_metrics
-        
+
+        # 批次4b1：仅为 task=classify 模型补充带口径的 top1/top5 视图。
+        # 训练口径直接复用上面已加载的 training_metrics.final_metrics，val 口径取
+        # model.json 的 gatekeeper.new_metrics；非 classify 详情结构逐字不变。
+        if model_meta.get("task") == "classify":
+            train_fm = None
+            th = (training_metrics or {}).get("training_history")
+            if isinstance(th, dict):
+                train_fm = th.get("final_metrics")
+            cm = _classify_metrics_of(model_meta, train_fm)
+            if cm:
+                model_meta["classify_metrics"] = cm
+
         # B-20 纵深防御：任何来源的 NaN/Infinity 在此统一置空，
         # 避免 Starlette(allow_nan=False) 序列化时抛 ValueError 导致整个接口 500
         return _sanitize_for_json(model_meta)

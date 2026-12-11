@@ -223,7 +223,32 @@
               @click="downloadVersionWeights(v)"
             >{{ downloadingVer === v.model_id ? '下载中...' : '⬇ 下载 .pt' }}</button>
           </div>
-          <div v-if="hasVerMetrics(v)" class="ver-metrics">
+          <!-- 分类模型（task=classify）：top1/top5 双口径，替代检测口径的 mAP 空位 -->
+          <div v-if="isClassify(v) && v.classify_metrics" class="ver-metrics cls-ver-metrics">
+            <div v-if="v.classify_metrics.accuracy_top1_train != null" class="ver-metric">
+              <span class="vm-label">top1 · 训练最优轮</span>
+              <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top1_train) }}</b>
+            </div>
+            <div v-if="v.classify_metrics.accuracy_top5_train != null" class="ver-metric">
+              <span class="vm-label">top5 · 训练最优轮</span>
+              <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top5_train) }}</b>
+            </div>
+            <div v-if="v.classify_metrics.accuracy_top1_val != null" class="ver-metric">
+              <span class="vm-label">top1 · 守门员 val</span>
+              <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top1_val) }}</b>
+            </div>
+            <div v-if="v.classify_metrics.accuracy_top5_val != null" class="ver-metric">
+              <span class="vm-label">top5 · 守门员 val</span>
+              <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top5_val) }}</b>
+            </div>
+            <div v-if="v.classify_metrics.train_source || v.classify_metrics.val_source" class="ver-metric cls-ver-src">
+              <span class="vm-label">口径说明</span>
+              <span v-if="v.classify_metrics.train_source">训练：{{ v.classify_metrics.train_source }}</span>
+              <span v-if="v.classify_metrics.val_source">val：{{ v.classify_metrics.val_source }}</span>
+            </div>
+          </div>
+          <!-- 检测/分割/OBB 等：原 mAP 显示逻辑逐字保留 -->
+          <div v-else-if="hasVerMetrics(v)" class="ver-metrics">
             <div class="ver-metric">
               <span class="vm-label">mAP50-95</span>
               <b>{{ fmtPct(metricOf(v, 'mAP50_95')) }}</b>
@@ -283,7 +308,31 @@
                   @click="downloadVersionWeights(v)"
                 >{{ downloadingVer === v.model_id ? '下载中...' : '⬇ 下载 .pt' }}</button>
               </div>
-              <div v-if="hasVerMetrics(v)" class="ver-metrics">
+              <div v-if="isClassify(v) && v.classify_metrics" class="ver-metrics cls-ver-metrics">
+                <div v-if="v.classify_metrics.accuracy_top1_train != null" class="ver-metric">
+                  <span class="vm-label">top1 · 训练最优轮</span>
+                  <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top1_train) }}</b>
+                </div>
+                <div v-if="v.classify_metrics.accuracy_top5_train != null" class="ver-metric">
+                  <span class="vm-label">top5 · 训练最优轮</span>
+                  <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top5_train) }}</b>
+                </div>
+                <div v-if="v.classify_metrics.accuracy_top1_val != null" class="ver-metric">
+                  <span class="vm-label">top1 · 守门员 val</span>
+                  <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top1_val) }}</b>
+                </div>
+                <div v-if="v.classify_metrics.accuracy_top5_val != null" class="ver-metric">
+                  <span class="vm-label">top5 · 守门员 val</span>
+                  <b>{{ fmtClassifyPct(v.classify_metrics.accuracy_top5_val) }}</b>
+                </div>
+                <div v-if="v.classify_metrics.train_source || v.classify_metrics.val_source" class="ver-metric cls-ver-src">
+                  <span class="vm-label">口径说明</span>
+                  <span v-if="v.classify_metrics.train_source">训练：{{ v.classify_metrics.train_source }}</span>
+                  <span v-if="v.classify_metrics.val_source">val：{{ v.classify_metrics.val_source }}</span>
+                </div>
+              </div>
+              <!-- 检测/分割/OBB 等：原 mAP 显示逻辑逐字保留 -->
+              <div v-else-if="hasVerMetrics(v)" class="ver-metrics">
                 <div class="ver-metric">
                   <span class="vm-label">mAP50-95</span>
                   <b>{{ fmtPct(metricOf(v, 'mAP50_95')) }}</b>
@@ -875,6 +924,10 @@ function fmtPct(v: number | null | undefined): string {
   if (v == null) return '—'
   return (v >= 0 && v <= 1.5 ? (v * 100).toFixed(1) + '%' : Number(v).toFixed(2))
 }
+// 分类模型判定：仅 task=classify 走 top1/top5 分支，其余类型保持原 mAP 展示逻辑
+const isClassify = (v: any) => String(v?.task || v?.model_info?.task || '').trim().toLowerCase() === 'classify'
+// 分类指标百分比：0.81818→81.8%，1.0→100%（去掉无意义的 .0）
+const fmtClassifyPct = (v: any) => (v == null ? '—' : `${Math.round(Number(v) * 1000) / 10}%`)
 
 function fmtDuration(job: any): string {
   const start = job?.created_at ? new Date(job.created_at).getTime() : 0
@@ -2118,6 +2171,10 @@ onMounted(async () => {
 .ver-metric { display: flex; flex-direction: column; gap: 2px; }
 .ver-metric b { font-size: 1.2rem; color: #8e44ad; }
 .vm-label { font-size: 0.72rem; color: #94a3b3; }
+/* 分类模型 top1/top5 指标（仅 task=classify 渲染） */
+.cls-ver-metrics { gap: 22px; }
+.cls-ver-src { max-width: 100%; font-size: 0.72rem; line-height: 1.5; color: #7f8c8d; }
+.cls-ver-src span:not(.vm-label) { font-size: 0.72rem; color: #7f8c8d; }
 .ver-meta { display: flex; gap: 14px; flex-wrap: wrap; font-size: 0.78rem; color: #7f8c8d; }
 
 .ver-override {

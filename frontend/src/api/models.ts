@@ -74,6 +74,18 @@ export interface GatekeeperReport {
   report?: string           // 中文诊断报告
 }
 
+/** 分类模型 top1/top5 指标（仅 task=classify 模型返回；批次5后端契约） */
+export interface ClassifyMetrics {
+  /** 训练 results.csv 最优轮口径 */
+  accuracy_top1_train?: number
+  accuracy_top5_train?: number
+  train_source?: string
+  /** 守门员 val 评估口径（round4） */
+  accuracy_top1_val?: number
+  accuracy_top5_val?: number
+  val_source?: string
+}
+
 export interface ModelDetails {
   model_id: string
   job_id?: string
@@ -103,6 +115,8 @@ export interface ModelDetails {
     job_id?: string
   }
   gatekeeper?: GatekeeperReport
+  /** 分类模型专属指标（检测/分割/OBB 无此字段） */
+  classify_metrics?: ClassifyMetrics
   override?: {
     from_status?: string
     to_status?: string

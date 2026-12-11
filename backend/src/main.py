@@ -88,7 +88,8 @@ async def health():
     return {
         "status": "ok",
         # 批次4a 特征标志：分类审核重建（6 教训修复版）已挂载；运行中的旧进程无此字段
-        "fixes": {"classify_audit_v2": True},
+        # 批次4b1 特征标志：算法库分类模型 top1/top5 指标接入列表与详情接口
+        "fixes": {"classify_audit_v2": True, "classify_model_metrics": True},
         "background_loops": {
             name: {k: v for k, v in state.items() if v is not None}
             for name, state in BG_LOOP_STATE.items()
